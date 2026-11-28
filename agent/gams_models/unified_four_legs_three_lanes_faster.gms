@@ -47,7 +47,7 @@ equations
          dynamics_position(i,k) 'lower bound of a vehicle position',
          car_following(i,k) 'car-following model',
          position_penalty(i,k) 'car-following model',
-	 pos_acceleration 'equation to help with relaxing power consumption equation';
+	 pos_acceleration(i,k) 'equation to help with relaxing power consumption equation';
 
 *Cost function. A relaxed version of Equation (24). We do not require exact match for the critical points. Instead, we try to minimizze the errors for matching those points.
 cost..                                                                           f =e= sum(k, sum(i, f_inst_ice(i,k))) + sum(k, sum(i, f_inst_ev(i,k))) + sum(k$(k_critical_points(k) ne 0), sum(i, power(s(i,k) - s_critical(i,k), 2)));
@@ -62,8 +62,10 @@ dynamics_position(i,k)$(k_dynamics(k) ne 0)..                                   
 *A relaxed version of Equation (25c)
 car_following(i,k)$(veh_dynamics(i) ne 0 and k_dynamics(k) ne 0)..               s(i,k) - s(i+1,k) =g= tau*v(i,k);
 
-* Help with power consumption equation relaxation
-pos_acceleration(i,k).. 							 a_plus(i,k) =g= a(i,k);
+* Help with power consumption equation relaxation: with a_plus >= 0 and a_plus >= a, minimizing the
+* EV energy (coefficient 1266*v >= 0) drives a_plus to max(0, a), so only positive acceleration costs traction energy.
+* Only EVs use a_plus, so the constraint is restricted to them (ICE-only problems are unchanged).
+pos_acceleration(i,k)$(veh_ice(i) ne 1)..                                        a_plus(i,k) =g= a(i,k);
 
 *Fuel consumption.
 fuel_consumption_ev(i,k)$(veh_ice(i) ne 1)..                                     f_inst_ev(i,k) =e= (1266*a_plus(i,k)*v(i,k) + 1266*9.8*0.006*v(i,k) + 1.3*power(v(i,k),3)-0.8 * (log(1 + exp(-10 * a(i,k))) / 10) * v(i,k))/10000;
@@ -72,7 +74,7 @@ fuel_consumption_ice(i,k)$(veh_ice(i) ne 0)..                                   
 fuel_consumption_ice_2(i,k)$(veh_ice(i) ne 1)..                                  f_inst_ice(i,k) =e= 0;
 
 *Equation (25e)
-a.up(i,k) = 4;
+a.up(i,k) = 5;
 a.lo(i,k) = -5;
 v.up(i,k) = 11;
 v.lo(i,k) = 0;
@@ -81,7 +83,7 @@ s.lo(i,k) = -200;
 v.fx(i,'1') = v_init(i);
 s.fx(i,'1') = s_init(i);
 
-model m /cost, dynamics_speed, dynamics_position, car_following, fuel_consumption_ice, fuel_consumption_ev, fuel_consumption_ice_2, fuel_consumption_ev_2/;
+model m /cost, dynamics_speed, dynamics_position, car_following, pos_acceleration, fuel_consumption_ice, fuel_consumption_ev, fuel_consumption_ice_2, fuel_consumption_ev_2/;
 
 solve m using nlp minimizing f;
 model_status = m.Modelstat;

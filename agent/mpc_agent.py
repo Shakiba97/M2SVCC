@@ -31,16 +31,19 @@ class MpcAgent:
         self.models_dir = os.path.dirname(os.path.realpath(__file__)) + "/gams_models"
         if not os.path.exists(self.models_dir):
             os.mkdir(self.models_dir)
+        #gams_dir = "/Library/Frameworks/GAMS.framework/Versions/49/Resources/"
+        #self.ws = GamsWorkspace(self.models_dir, system_directory=gams_dir, debug=1)
         gams_dir = "/opt/gams"
         self.ws = GamsWorkspace(self.models_dir, system_directory=gams_dir, debug=1)
         if paras["ped_phasing"] == "Concurrent":
-            self.gams_file_slower = (self.models_dir + "/" + intersection_type + "_slower_Pedestrians.gms")
+            self.gams_file_slower = (self.models_dir + "/" + intersection_type + "_slower_Bikes_" + paras[
+                "ped_phasing"] + "_" + f"({paras['ped_subsetting']})" + ".gms")
         elif paras["ped_phasing"] == "Exclusive":
-            self.gams_file_slower = (self.models_dir + "/" + intersection_type + "_slower_Pedestrians (Exclusive).gms")
+            self.gams_file_slower = (self.models_dir + "/" + intersection_type + "_slower_Bikes_" + paras[
+                "ped_phasing"] + ".gms")
         self.gams_file_faster = (
             self.models_dir + "/" + intersection_type + "_faster.gms"
         )
-
         ## We apply the solutions for one slower scale step size after solving the MPC problems.
         ## However, the SUMO simulation step size equals to the faster scale step size. We need to
         ## know when is the next global time step to solve the MPC problems again. It is updated
@@ -64,13 +67,12 @@ class MpcAgent:
         }
 
         self.f=[]
-        self.f_ped=[]
-        self.f_veh=[]
         self.f_throughput=[]
         self.f_dist=[]
         self.f_transit=[]
         self.f_delay=[]
         self.f_ped_throughput=[]
+        self.f_bike_throughput=[]
         self.extension_steps=1
         self.is_extended = False
         self.ped_times_veh=[]
@@ -86,11 +88,14 @@ class MpcAgent:
                         controlled_links = traci.trafficlight.getControlledLinks(inter_id)
                         green_lanes = []
                         green_crossings = []
-                        # Iterate over signal states and match with controlled links
-                        for i, state in enumerate(signal_state[:-1]):
+                        # Iterate over signal states and match with controlled links (all of them: the
+                        # last link is a real one, crossing c5, on the bike networks)
+                        for i, state in enumerate(signal_state):
                             if state == 'G' and i < len(controlled_links):  # Ensure index is valid
                                 all_red = False
                                 for link_tuple in controlled_links[i]:  # Each entry is (incoming_lane, outgoing_lane, crossing)
+                                    # print(link_tuple)
+                                    # print(controlled_links[i])
                                     incoming_lane = link_tuple[0]
                                     crossing = traci.lane.getEdgeID(link_tuple[1])
                                     # Store vehicle lanes and pedestrian crossings
@@ -99,12 +104,18 @@ class MpcAgent:
                                         green_crossings.append(crossing)
                                     if incoming_lane in self.paras["network_graph"][inter_id]["incoming_veh"].keys():
                                         green_lanes.append(incoming_lane)
+                            elif state=='g':
+                                all_red = False
                         if all_red:
                             self.paras["all_red_index"] = index
-                        if self.paras["ped_phasing"]=="Exclusive" and len(green_crossings) == len(self.paras["network_graph"][inter_id]["crossing"].keys()):
-                            self.exclusive_phase_ind=index
+                        # if (self.paras["ped_phasing"]=="Exclusive" or self.paras["ped_phasing"]=="Hybrid") and len(green_crossings) == len(self.paras["network_graph"][inter_id]["crossing"].keys()):
+                        # self.exclusive_phase_ind=index
+                        self.exclusive_phase_ind=8
                         self.ped_phase_map[index] = green_crossings
                         self.veh_phase_map[index] = green_lanes
+        # TODO: make this a dictionary of different intersections
+        self.paras["ped_phase_map"] = self.ped_phase_map
+        self.paras["veh_phase_map"] = self.veh_phase_map
 
 
     def reset_solutions(self):
@@ -145,10 +156,11 @@ class MpcAgent:
         self.max_acc = paras["max_acc"]
         self.comf_acc = paras["comf_acc"]
         self.delta_idm = paras["delta_idm"]
-        self.vehicle_length = paras["vehicle_length"]
+        self.vehicle_length = paras["length"]
 
         #self.cross_map = {':1_c0': 'N', ':1_c2': 'E', ':1_c4': 'S', ':1_c5': 'W', ':1_c3': 'NWSE', ':1_c1': 'NESW'}
         self.num_cross=len(paras["network_graph"][inter_id]["crossing"].keys())
+        self.num_bikelane=len(paras["network_graph"][inter_id]["incoming_bike"].keys())
 
     def set_slower_scale_constant_paras_single_intersection(self):
         """Set the constant parameters of the slower scale model"""
@@ -168,6 +180,10 @@ class MpcAgent:
         m = self.db_slower.add_set("m", 1, 'crossings')
         for ind in range(1, self.num_cross + 1):
             m.add_record(str(ind))
+
+        n = self.db_slower.add_set("n", 1, 'bike lanes')
+        for ind in range(1, self.num_bikelane + 1):
+            n.add_record(str(ind))
 
         h = self.db_slower.add_parameter(
             "h", 0, "length of the time interval, i.e., the step size"
@@ -211,14 +227,18 @@ class MpcAgent:
         j = self.db_slower.get_set("j")
         l = self.db_slower.get_set("l")
         m = self.db_slower.get_set("m")
+        n = self.db_slower.get_set("n")
         k= self.db_slower.get_set("k")
 
         pos_vehicles = intersection_state["pos_vehicles"]
+        veh_len = intersection_state["vehicle_length"]
+        minG = intersection_state["minGap"]
         wt_vehicles = intersection_state["wt_vehicles"]
         cur_phase = intersection_state["signal_phase"]
         num_vehicles_max = intersection_state["num_vehicles_max"]
         pedestrian_demand=intersection_state["pedestrian_demand"]
-        weights= self.paras["weight(Vehicles/Pedestrians)"]
+        bicycle_demand=intersection_state["bike_demand"]
+        weights= self.paras["weight(Vehicles/Pedestrians/Bikes)"]
 
         i = self.db_slower.add_set("i", 1, "vehicles")
         for ind in range(1, num_vehicles_max + 1):
@@ -229,6 +249,9 @@ class MpcAgent:
             2,
             "indicators showing that whether there is a vehicle i at lane j",
         )
+        vehicle_length = self.db_slower.add_parameter_dc("vehicle_length", [i, j], "length of vehicle (bike or passenger car)")
+        minGap = self.db_slower.add_parameter_dc("minGap", [i, j], "minimum gap between current and leading (bike=0.5, car=2)")
+
         s_init = self.db_slower.add_parameter_dc(
             "s_init", [i, j], "initial position of vehicle i at lane j"
         )
@@ -242,6 +265,7 @@ class MpcAgent:
             "indicator of vehicles to calculate the car-following distances",
         )
         ped_Demand = self.db_slower.add_parameter_dc("ped_Demand", [m, k], "Pedestrian demand for each crossing m for the next k steps of prediction horizon")
+        bike_Demand = self.db_slower.add_parameter_dc("bike_Demand", [n, k], "Bike demand for each bike pass n for the next k steps of prediction horizon")
 
         extension_steps = self.db_slower.add_parameter(
             "Gp", 0, "length of the time interval, i.e., the step size"
@@ -254,10 +278,15 @@ class MpcAgent:
         ped_weight = self.db_slower.add_parameter(
             "Wp", 0, "Weighting factor for Pedestrians"
         )
+        bike_weight = self.db_slower.add_parameter(
+            "Wb", 0, "Weighting factor for Bikes"
+        )
 
         for ind_lane in range(len(pos_vehicles)):
             for ind_vehicle in range(len(pos_vehicles[ind_lane])):
                 vehicle_indi.add_record((str(ind_vehicle + 1), str(ind_lane + 1)))
+                vehicle_length.add_record((str(ind_vehicle + 1), str(ind_lane + 1))).value = (veh_len[ind_lane][ind_vehicle])
+                minGap.add_record((str(ind_vehicle + 1), str(ind_lane + 1))).value = (minG[ind_lane][ind_vehicle])
                 s_init.add_record((str(ind_vehicle + 1), str(ind_lane + 1))).value = (
                     pos_vehicles[ind_lane][ind_vehicle]
                 )
@@ -281,8 +310,15 @@ class MpcAgent:
                 cum+=len(pedestrian_demand[ind_cross+1][ind_step])
                 ped_Demand.add_record((str(ind_cross+1),str(ind_step))).value = cum ## the current demand should be considered for the q(m, 3) which is the phase after the current phase
 
+        for ind_bl in range(self.num_bikelane):
+            cum=0
+            for ind_step in range(1, self.num_steps+2):
+                cum+=len(bicycle_demand[ind_bl+1][ind_step])
+                bike_Demand.add_record((str(ind_bl+1),str(ind_step))).value=cum
+
         veh_weight.add_record().value = weights[0]
         ped_weight.add_record().value = weights[1]
+        bike_weight.add_record().value = weights[2]
 
 
     def run_gams_to_solve_slower_scale_problem_single_intersection(self):
@@ -290,7 +326,7 @@ class MpcAgent:
         self.model_slower = self.ws.add_job_from_file(self.gams_file_slower)
         opt_slower = self.ws.add_options()
         opt_slower.defines["gdxincname"] = self.db_slower.name
-        print(self.db_slower.name)
+        # print(self.db_slower.name)
         self.model_slower.run(opt_slower, databases=self.db_slower)
         if self.model_slower.out_db["model_status"][()].value not in [1, 2, 8]:
             print(self.model_slower.out_db.name)
@@ -315,10 +351,6 @@ class MpcAgent:
         ## Collect solutions
         for item in self.model_slower.out_db["f"]:
             self.f.append(item.level)
-        for item in self.model_slower.out_db["f_ped"]:
-            self.f_ped.append(item.level)
-        for item in self.model_slower.out_db["f_veh"]:
-            self.f_veh.append(item.level)
         for item in self.model_slower.out_db["f_throughput"]:
             self.f_throughput.append(item.level)
         # print("f_throughput: ",sum(self.f_throughput)/len(self.f_throughput))
@@ -334,11 +366,21 @@ class MpcAgent:
         for item in self.model_slower.out_db["f_ped_throughput"]:
             self.f_ped_throughput.append(item.level)
         #print("f_ped_throughput: ", sum(self.f_ped_throughput)/len(self.f_ped_throughput))
+        for item in self.model_slower.out_db["f_bike_throughput"]:
+            self.f_bike_throughput.append(item.level)
+
+        # print(self.f_throughput[-1] + self.f_dist[-1]/100 + self.f_transit[-1]*5 + self.f_delay[-1]/50)
+        # print(self.f_ped_throughput[-1]*5/5)
+        # print(self.f_bike_throughput[-1]*5)
         #
-        Vehicle_cost=sum(self.f_throughput)/len(self.f_throughput) + sum(self.f_dist)/len(self.f_dist)/100 + sum(self.f_transit)/len(self.f_transit)*5 + sum(self.f_delay)/len(self.f_delay)/50
-        Pedestrian_cost=sum(self.f_ped_throughput)/len(self.f_ped_throughput)*5
-        print(Vehicle_cost)
-        print(Pedestrian_cost)
+        # Vehicle_cost    = list(self.model_slower.out_db["f_veh"])[0].level
+        # Pedestrian_cost = list(self.model_slower.out_db["f_ped"])[0].level
+        # Bike_cost       = list(self.model_slower.out_db["f_bike"])[0].level
+        #
+        # print("Vehicle_cost: ", Vehicle_cost)
+        # print("Pedestrian_cost: ", Pedestrian_cost)
+        # print("Bike_cost: ", Bike_cost)
+
         #
         # self.ped_times_veh.append(Pedestrian_cost/Vehicle_cost)
         # print("Vehicle Cost: ", sum(self.f_throughput)/len(self.f_throughput) +
@@ -347,9 +389,9 @@ class MpcAgent:
         #                         sum(self.f_delay)/len(self.f_delay)/50)
         # print("pedestrian Cost: ",  sum(self.f_ped_throughput)/len(self.f_ped_throughput)*5)
         # print("Mean of ped times veh values: ", sum(self.ped_times_veh)/len(self.ped_times_veh))
-        print("Vehicle cost at this point: ", self.f_veh[-1])
-        print("Pedestrian cost at this point: ", self.f_ped[-1])
-        print("objective function at this point:", self.f[-1])
+        # print("Vehicle cost at this point: ", self.f_throughput[-1]+self.f_dist[-1]/100+self.f_transit[-1]*5+self.f_delay[-1]/50)
+        # print("Pedestrian cost at this point: ", self.f_ped_throughput[-1]*5)
+        # print("objective function at this point:", self.f[-1])
 
         for rec in self.model_slower.out_db["p"]:
             p_gams[int(rec.key(0)) - 1].append(round(rec.level))
@@ -367,30 +409,44 @@ class MpcAgent:
             if is_yellow:
                 following_phases.append(-1)
 
+        print(following_phases)
         current_phase=traci.trafficlight.getPhase(inter_id)
         if following_phases[0] == -1:
-            if self.paras["ped_phasing"]=="Exclusive" and current_phase == self.exclusive_phase_ind:
+            if self.paras["ped_phasing"] == "Exclusive" and current_phase == self.exclusive_phase_ind:
                 prv_step = self.next_global_step_to_re_solve_the_netwok
                 for cross in self.paras["network_graph"][inter_id]["crossing"]:
-                    if self.paras["network_graph"][inter_id]["crossing"][cross]["phasing"]=="Diagonal":
+                    if self.paras["network_graph"][inter_id]["crossing"][cross]["phasing"] == "Diagonal":
                         crossing_length = self.paras["network_graph"][inter_id]["crossing"][cross]["length"]
-                        all_red_clearance= int(crossing_length/self.paras['ped_speed'])
-                all_red_clearance=20
+                        all_red_clearance = int(crossing_length / self.paras['ped_speed'])
+                all_red_clearance = 20
                 self.next_global_step_to_re_solve_the_netwok += int(
                     all_red_clearance / self.delta_T_faster
                 )
                 self.is_extended = False
                 self.extension_steps = 1
             else:
-                prv_step = self.next_global_step_to_re_solve_the_netwok
-                self.next_global_step_to_re_solve_the_netwok += int(
-                    (self.yellow_time+self.all_red_time) / self.delta_T_faster
-                )
-                self.is_extended = False
-                self.extension_steps = 1
+                if self.paras["ped_phasing"] == "Exclusive":
+                    prv_step = self.next_global_step_to_re_solve_the_netwok
+                    self.next_global_step_to_re_solve_the_netwok += int(
+                        (self.yellow_time + self.all_red_time) / self.delta_T_faster
+                    )
+                    self.is_extended = False
+                    self.extension_steps = 1
+                else:
+                    prv_step = self.next_global_step_to_re_solve_the_netwok
+                    if len(self.ped_phase_map[current_phase]) > 0:
+                        self.next_global_step_to_re_solve_the_netwok += int(
+                            (self.yellow_time + self.all_red_time + self.paras["ped_FDW"]) / self.delta_T_faster
+                        )
+                    else:
+                        self.next_global_step_to_re_solve_the_netwok += int(
+                            (self.yellow_time + self.all_red_time) / self.delta_T_faster
+                        )
+                    self.is_extended = False
+                    self.extension_steps = 1
         else:
             # check for pedestrian extension:
-            if self.paras["ped_phasing"]=="Exclusive":
+            if self.paras["ped_phasing"] == "Exclusive":
                 Gp = 0
                 next = following_phases[0]
 
@@ -404,10 +460,11 @@ class MpcAgent:
                             if ped_demand[cross] > 0:
                                 crossing_length = self.paras["network_graph"][inter_id]["crossing"][cross]["length"]
                                 crossing_width = self.paras["network_graph"][inter_id]["crossing"][cross]["width"]
-                                minimum_green = 3.2 + crossing_length / self.paras['ped_speed'] + 2.7 * ped_demand[cross] / (crossing_width * 3.28)
+                                minimum_green = 3.2 + crossing_length / self.paras['ped_speed'] + 2.7 * ped_demand[
+                                    cross] / (crossing_width * 3.28)
                                 Gp = max(Gp, minimum_green)
                         print("Gp: ", Gp)
-                        self.extension_steps = max(int(Gp / self.delta_T)-4, 1)
+                        self.extension_steps = max(int(Gp / self.delta_T) - 4, 1)
                         ## I subtracted by 4 because we are implementing this effect on all-red instead (equivalant to controling the pedestrian behavior and force them too stop when there is not much time left)
 
                         # print("extension steps just calculated: ", self.extension_steps)
@@ -420,7 +477,7 @@ class MpcAgent:
                 self.next_global_step_to_re_solve_the_netwok += int(
                     self.delta_T / self.delta_T_faster
                 )
-            elif self.paras["ped_phasing"]=="Concurrent":
+            elif self.paras["ped_phasing"] == "Concurrent":
                 # check for pedestrian extension:
                 Gp = 0
                 next = following_phases[0]
@@ -429,7 +486,7 @@ class MpcAgent:
                 self.extension_steps = max(1, self.extension_steps - 1)
                 if self.extension_steps > 1:
                     self.is_extended = True
-                #print("is previously extended: ", self.is_extended)
+                # print("is previously extended: ", self.is_extended)
                 if next != after_next and self.is_extended == False:
                     # if (next != after_next or current_phase==8) and self.is_extended==False:
                     for cross in self.ped_phase_map[next]:
@@ -438,26 +495,30 @@ class MpcAgent:
                             # print(f"pedestrian demand for {dir} direction is:", ped_demand[dir])
                             crossing_length = self.paras["network_graph"][inter_id]["crossing"][cross]["length"]
                             crossing_width = self.paras["network_graph"][inter_id]["crossing"][cross]["width"]
-                            minimum_green = 3.2 + crossing_length / self.paras['ped_speed'] + 2.7 * ped_demand[cross] / (crossing_width * 3.28)
+                            minimum_green = 3.2 + crossing_length / self.paras['ped_speed'] + 2.7 * ped_demand[
+                                cross] / (crossing_width * 3.28) - self.paras["yellow_time"] - self.paras[
+                                                "all_red_time"] - self.paras["ped_FDW"] - self.paras["ped_LPI"]
                             Gp = max(Gp, minimum_green)
-                        if self.paras["weight(Vehicles/Pedestrians)"][1] == 0: #for vehicle-only control there is no pedestrian demand responsive phase
-                            Gp = 20
-
-                    #print("Gp: ", Gp)
+                        if self.paras["weight(Vehicles/Pedestrians/Bikes)"] == (1, 0, 0): #for vehicle-only control there is no pedestrian and bike responsive phase
+                            Gp = 25
+                    # print("Gp: ", Gp)
                     # Gp= 0
-                    self.extension_steps = max(int(Gp / self.delta_T), 1)
-
-                    #print("extension steps just calculated: ", self.extension_steps)
+                    self.extension_steps = max(round(Gp / self.delta_T), 1)
+                    # I subtracted 5 seconds of FDW time: (3.2*5 - 7 (WALK) - 3(yellow) -1 (all-red) = 5)
+                    print("extension steps just calculated: ", self.extension_steps)
                     Gp = 0
                     # Gp = min(Gp, 20)
                     # print("ultimate Gp: ", Gp)
                 print("extension steps: ", self.extension_steps)
                 prv_step = self.next_global_step_to_re_solve_the_netwok
-                self.next_global_step_to_re_solve_the_netwok += int(
-                    max(self.delta_T, Gp) / self.delta_T_faster
-                )
+                if len(self.ped_phase_map[following_phases[0]]) > 0 and current_phase != following_phases[0]:
+                    self.next_global_step_to_re_solve_the_netwok += int(
+                        (max(self.delta_T, Gp) + self.paras["ped_LPI"]) / self.delta_T_faster)
+                else:
+                    self.next_global_step_to_re_solve_the_netwok += int(
+                        (max(self.delta_T, Gp)) / self.delta_T_faster)
         self.phase_list_multi.append(following_phases[0])
-        self.duration_list_multi.append((self.next_global_step_to_re_solve_the_netwok-prv_step)*0.5)
+        self.duration_list_multi.append((self.next_global_step_to_re_solve_the_netwok - prv_step) * 0.5)
         # if ((self.next_global_step_to_re_solve_the_netwok-prv_step)*0.5)>30:
         #     print("error")
         ## Reset the index of faster scale solutions.
@@ -468,40 +529,41 @@ class MpcAgent:
             "following_phases": following_phases,
         }
 
+
     def prepare_faster_scale_input_from_slower_scale_solution(self, intersection_state):
-        """Collect the critical points from the slower scale solution.
-        Args:
-            num_vehicles_max: From intersection_state. See set_slower_scale_dynamic_paras_single_intersection for explanation.
+            """Collect the critical points from the slower scale solution.
+            Args:
+                num_vehicles_max: From intersection_state. See set_slower_scale_dynamic_paras_single_intersection for explanation.
 
-        Returns:
-            critical_points: The critical points in the faster scale.
-            pos_vehicles_point: Position of vehicles at critical points
-            steps_faster: Total number of faster scale steps corresponding to the entire slower scale horizon.
+            Returns:
+                critical_points: The critical points in the faster scale.
+                pos_vehicles_point: Position of vehicles at critical points
+                steps_faster: Total number of faster scale steps corresponding to the entire slower scale horizon.
 
-        """
-        num_vehicles_max = intersection_state["num_vehicles_max"]
-        steps_faster = 0
-        critical_points = []
-        s_vehicles_point = [
-            [[] for _ in range(num_vehicles_max)] for _ in range(self.num_lanes)
-        ]
-        temp = 0
-        while temp < self.faster_steps_from_slower:
-            # if self.slower_scale_solution["following_phases"][temp] == -1:
-            #     steps_faster += int(self.yellow_time / self.delta_T_faster)
-            # else:
-            steps_faster += int( self.delta_T / self.delta_T_faster)
-            critical_points.append(steps_faster)
-            for i in range(self.num_lanes):
-                for j in range(num_vehicles_max):
-                    if self.slower_scale_solution["s_vehicles_slower"][i][j]:
-                        s_vehicles_point[i][j].append(
-                            self.slower_scale_solution["s_vehicles_slower"][i][j][
-                                temp + 1
-                            ]
-                        )
-            temp += 1
-        return (critical_points, s_vehicles_point, steps_faster)
+            """
+            num_vehicles_max = intersection_state["num_vehicles_max"]
+            steps_faster = 0
+            critical_points = []
+            s_vehicles_point = [
+                [[] for _ in range(num_vehicles_max)] for _ in range(self.num_lanes)
+            ]
+            temp = 0
+            while temp < self.faster_steps_from_slower:
+                # if self.slower_scale_solution["following_phases"][temp] == -1:
+                #     steps_faster += int(self.yellow_time / self.delta_T_faster)
+                # else:
+                steps_faster += int( self.delta_T / self.delta_T_faster)
+                critical_points.append(steps_faster)
+                for i in range(self.num_lanes):
+                    for j in range(num_vehicles_max):
+                        if self.slower_scale_solution["s_vehicles_slower"][i][j]:
+                            s_vehicles_point[i][j].append(
+                                self.slower_scale_solution["s_vehicles_slower"][i][j][
+                                    temp + 1
+                                ]
+                            )
+                temp += 1
+            return (critical_points, s_vehicles_point, steps_faster)
 
     def set_faster_scale_dynamic_paras_single_lane(
         self,
@@ -657,6 +719,10 @@ class MpcAgent:
                 id_vehicles_init = intersection_state["vehicle_id"][i]
                 pos_vehicles_init = intersection_state["pos_vehicles"][i]
                 pos_vehicles_point = s_vehicles_point[i]
+                # print("i: ", i)
+                # print(id_vehicles_init)
+                # print(pos_vehicles_init)
+                # print(speed_vehicles_init)
                 self.db_faster = self.ws.add_database()
                 self.set_faster_scale_dynamic_paras_single_lane(
                     critical_points,
@@ -713,9 +779,14 @@ class MpcAgent:
         speed_commands = {}
         for inter_id in network_state:
             if network_state[inter_id]["num_vehicles_max"] > 0:
+                vehicle_types = network_state[inter_id]["vehicle_types"]
                 for j in range(network_state[inter_id]["num_lane"]):
                     for k in range(len(v_vehicles_faster[j])):
                         veh_id = vehicle_ids[j][k]
+                        if "bike" in veh_id:
+                            type = "Bike"
+                        else:
+                            type = "Car"
                         if veh_id not in all_vehicles:
                             continue
                         if veh_id in self.network_cav_ids:
@@ -731,13 +802,15 @@ class MpcAgent:
                                     pos_fv = -(
                                         network_state[inter_id]["lane_length"][j]
                                         - traci.vehicle.getLanePosition(front_veh_id)
-                                        - 13
                                     )
+                                    if "bike" in front_veh_id:
+                                        length_fv = self.vehicle_length["Bike"]
+                                    else:
+                                        length_fv = self.vehicle_length["Car"]
                                     speed_cv = traci.vehicle.getSpeed(veh_id)
                                     pos_cv = -(
                                         network_state[inter_id]["lane_length"][j]
                                         - traci.vehicle.getLanePosition(veh_id)
-                                        - 13
                                     )
                                     s_star = (
                                         2
@@ -746,13 +819,13 @@ class MpcAgent:
                                         / (
                                             2
                                             * (
-                                                self.max_acc
+                                                self.max_acc[type]
                                                 * self.comf_acc
                                             )
                                             ** 0.5
                                         )
                                     )
-                                    a_ref = self.max_acc * (
+                                    a_ref = self.max_acc[type] * (
                                         1
                                         - (speed_cv / self.network_speed_limit)
                                         ** self.delta_idm
@@ -761,7 +834,7 @@ class MpcAgent:
                                             / (
                                                 pos_fv
                                                 - pos_cv
-                                                - self.vehicle_length
+                                                - length_fv
                                             )
                                         )
                                         ** 2
