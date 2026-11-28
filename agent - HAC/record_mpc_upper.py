@@ -27,7 +27,7 @@ from hrl.upper.mpc_teacher import MpcPhaseTeacher
 
 def main():
     p = parser(__doc__)
-    p.add_argument("--episodes", type=int, default=6, help="MPC episodes to record (ped levels cycle)")
+    p.add_argument("--episodes", type=int, default=6, help="MPC episodes to record (each draws its own demand, see demand_source)")
     p.add_argument("--epsilon", type=float, default=0.1,
                    help="probability of applying a random legal phase instead of the MPC's (critic coverage)")
     p.add_argument("--out", help="default: runs/<run>/mpc_upper_demos.pt")
