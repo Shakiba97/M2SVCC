@@ -2,9 +2,13 @@
 
 Timeline of one upper decision (an "option" in the Options-Framework sense):
 
-    decision -> [yellow 5 s + all-red 2 s, only if the phase changes] -> 5 s phase-pure window
+    decision -> [clearance, only if the phase changes] -> [head start (LPI / delayed_turn)]
+             -> 5 s phase-pure window
 
-The upper transition spans the whole option and is discounted by its duration (SMDP).
+The clearance is the scenario's (upper/signal_plan.py): Concurrent, flashing don't-walk 5 s
+(phases that serve a crossing) + yellow 3 s + all-red 2 s; Exclusive, yellow 3 s, or 20 s
+all-red after the all-walk phase. The upper transition spans the whole option and is
+discounted by its duration (SMDP).
 The window-end target s_ref is the world model's prediction for the end of the option.
 
 Each SUMO step (HACController.step):
@@ -45,16 +49,15 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         self._network_state = None
         self.cbf = CBFParams.from_config(cfg)
         self.n_window = int(round(cfg.window / cfg.dt))
-        self.n_yellow = int(round(cfg.yellow_time / cfg.dt))
-        self.n_all_red = int(round(cfg.all_red_time / cfg.dt))
+        self.tau_norm = plan.max_transition_seconds + cfg.window    # longest option [s]
         self.tracker = PhaseTracker(cfg, plan)
         self.option = None
         self.pending = {}            # vid -> data of the lower transition started last step
         self.committed = set()       # CAVs that could not stop at yellow onset (h_red inactive)
         self.weights = (cfg.alpha, cfg.beta, cfg.gamma_bike)
         if cfg.preference_conditioned and training:
-            w = np.random.dirichlet([1.0, 1.0])
-            self.weights = (float(w[0]), float(w[1]), cfg.gamma_bike)
+            w = np.random.dirichlet([1.0, 1.0, 1.0])
+            self.weights = (float(w[0]), float(w[1]), float(w[2]))
         self.step_count = 0
         self.decisions = 0
         self.stats = {k: 0.0 for k in (
@@ -80,6 +83,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         obs = env.observe()
         ped_counts, ped_delays = env.pedestrian_stats(network_state)
         q, w, vlane = env.lane_stats(obs)
+        bq, bw = env.bike_stats(obs)
         zone = self._zone(obs)
         zone_ids = [obs["ids"][i] for i in zone]
         has, gap, vl, al = env.leaders(obs, zone_ids)
@@ -147,11 +151,11 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                         rewards[vid] += float(rg[0])
                         self.stats["goal_shortfall_sum"] += float(short[0])
                         self.stats["goal_count"] += 1
-            s_up = self._upper_state(self.tracker, q, w, vlane, ped_counts, ped_delays)
+            s_up = self._upper_state(self.tracker, q, w, vlane, ped_counts, ped_delays, bq, bw)
             mask = self.tracker.mask()
             self._finish_option(s_up, mask, done=False)
             k = self._select_phase(s_up, mask, obs, ped_counts, ped_delays)
-            sched, n_clear = self.plan.option_schedule(self.tracker.k, k, self.n_window, self.n_yellow, self.n_all_red)
+            sched, n_clear = self.plan.option_schedule(self.tracker.k, k, self.n_window)
             if n_clear:
                 self.stats["phase_changes"] += 1
             self.option = Option(k=k, schedule=sched, n_clear=n_clear, s_upper=s_up, mask=mask,
@@ -163,6 +167,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         # during the coming step for the CBF, the gating m_t, the violation check and B_model.
         idx = opt.schedule[opt.ptr]
         env.set_phase(idx)
+        env.bike_lane_change_control(idx)
         state_now = self.plan.all_states[idx]
         obs["code"] = np.array([char_code(state_now[lk]) if lk >= 0 else GREEN for lk in obs["link"]], np.int64)
         obs["state_string"] = state_now
@@ -194,9 +199,9 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         gp = np.array([lead[vid][1] for vid in zone_ids], float)
         vlp = np.array([lead[vid][2] for vid in zone_ids], float)
         alp = np.array([lead[vid][3] for vid in zone_ids], float)
-        vec = lower_obs(cfg, d_stop=d_stop, v=v, gap=gp, has_lead=hl, v_lead=vlp, a_lead=alp, phase_k=opt.k,
-                        tau_win=tau_win, g_lane=gated.astype(float), u_goal=u_goal, ds_ref=ds_ref, is_ev=is_ev,
-                        g_next=g_next)
+        vec = lower_obs(cfg, n_phases=self.plan.n_phases, tau_norm=self.tau_norm, d_stop=d_stop, v=v, gap=gp,
+                        has_lead=hl, v_lead=vlp, a_lead=alp, phase_k=opt.k, tau_win=tau_win,
+                        g_lane=gated.astype(float), u_goal=u_goal, ds_ref=ds_ref, is_ev=is_ev, g_next=g_next)
         phi = goal_potential(cfg, u_goal=u_goal, ds_ref=ds_ref, v_ego=v, tau_win=tau_win) if n else np.zeros(0)
 
         # (4) store last step's transitions. One non-finite reward or state in B_lower turns the
@@ -257,7 +262,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
 
         # (7) upper cost accumulated over the option
         veh, ped, bike = upper_cost_terms(q, w, [ped_counts[c] for c in self.plan.crossing_ids],
-                                          [ped_delays[c] for c in self.plan.crossing_ids])
+                                          [ped_delays[c] for c in self.plan.crossing_ids], bq, bw)
         self._last_cost = (veh, ped, bike)
         opt.veh_int += veh * dt
         opt.ped_int += ped * dt

@@ -1,9 +1,11 @@
 """One upper decision ("option", Options Framework).
 
-    decision -> [yellow 5 s + all-red 2 s, only if the phase changes] -> 5 s phase-pure window
+    decision -> [clearance of the current phase, only if the phase changes]
+             -> [head start of the new phase, LPI / delayed_turn only] -> 5 s phase-pure window
 
-The option carries what the upper transition needs (S_upper, mask, accumulated costs,
-CBF corrections) and the window-end targets s_ref given to the CAVs.
+The clearance and head start depend on the scenario (upper/signal_plan.py). The option
+carries what the upper transition needs (S_upper, mask, accumulated costs, CBF corrections)
+and the window-end targets s_ref given to the CAVs.
 """
 from dataclasses import dataclass, field
 

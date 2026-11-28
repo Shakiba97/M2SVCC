@@ -10,8 +10,9 @@ import numpy as np
 def upper_cost_terms(lane_q, lane_w, ped_n, ped_d, bike_n=None, bike_d=None):
     """Instantaneous sums  sum_j q_j w_j,  sum_m N_m D_m,  sum_n N_n D_n  (Sec. 7.1).
 
-    q_j vehicles halting on lane j, w_j their mean waiting time; N_m pedestrians waiting
-    for crossing m, D_m their mean waiting time. Cyclists are absent from the network.
+    q_j vehicles halting on car lane j, w_j their mean waiting time; N_m pedestrians waiting
+    for crossing m, D_m their mean waiting time; N_n cyclists halting on bike lane n, D_n
+    their mean waiting time (cyclists in a car lane are in that lane's q_j, w_j).
     """
     veh = float(np.sum(np.asarray(lane_q) * np.asarray(lane_w)))
     ped = float(np.sum(np.asarray(ped_n) * np.asarray(ped_d)))

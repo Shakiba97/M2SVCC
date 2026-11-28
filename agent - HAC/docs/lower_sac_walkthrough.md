@@ -126,7 +126,8 @@ def soft_update(target, source, tau):
 - **Line 13, `def __init__(self, obs_dim, cfg):`**: `__init__` runs once, when the object is created.
   That happens in `build_agents` in runner.py.
   - `obs_dim` = 19: the 19 numbers describing one CAV's situation, built in
-    [state.py](../hrl/lower/state.py):
+    [state.py](../hrl/lower/state.py). (That is with a Concurrent signal set-up, 8 phases. With
+    Exclusive there are 9 phases, so 20 numbers; this walkthrough uses 19 throughout.)
     - distance to the stop line, speed, gap to the leader, the leader's speed and acceleration;
     - the current phase (8 numbers, one of them 1);
     - time left in the window, whether its lane is green now, goal information (`u_goal`, `ds_ref`);

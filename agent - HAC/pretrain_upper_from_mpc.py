@@ -25,7 +25,7 @@ FIELDS = {"s": np.float32, "a": np.int64, "r": np.float32, "s2": np.float32, "do
           "duration": np.float32, "mask": np.float32, "mask2": np.float32}
 # Fields that change r_upper or the SMDP discount: recorded rewards are only valid if they match.
 REWARD_FIELDS = ("alpha", "beta", "gamma_bike", "upper_reward_scale", "upper_reward_mode", "lambda_cbf",
-                 "window", "yellow_time", "all_red_time", "dt", "gamma_up", "preference_conditioned")
+                 "window", "dt", "gamma_up", "preference_conditioned")
 
 
 def columns(rows):
@@ -62,7 +62,12 @@ def main():
     if diff:
         print(f"WARNING: recorded with different reward settings (recorded, now): {diff}")
 
-    _, _, upper, _ = build_agents(cfg)
+    plan, _, upper, _ = build_agents(cfg)
+    scenario = plan.scenario.name
+    if data.get("scenario") != scenario:
+        # The clearances (and so the rewards and durations) and the phase set depend on it.
+        raise SystemExit(f"{demos} was recorded with signal set-up {data.get('scenario')}, but "
+                         f"configs/set_parameters.py now gives {scenario}")
     if upper.actor[0].in_features != len(rows[0]["s"]):
         raise SystemExit(f"S_upper has {len(rows[0]['s'])} entries in {demos} but {upper.actor[0].in_features} "
                          "with this config (preference_conditioned?)")
@@ -83,7 +88,7 @@ def main():
 
     S, M, K = tensors(train_rows)
     held = tensors(held_rows) if held_rows else None
-    hold_rate = float(np.mean([int(np.argmax(r["s"][:8])) == r["teacher_k"] for r in bc_rows]))
+    hold_rate = float(np.mean([int(np.argmax(r["s"][:plan.n_phases])) == r["teacher_k"] for r in bc_rows]))
     print(f"{len(rows)} transitions, {len(bc_rows)} with an MPC phase ({len(train_rows)} train, "
           f"{len(held_rows)} held out = episode {held_ep}); the MPC holds the current phase in {hold_rate:.0%}")
 
@@ -116,7 +121,8 @@ def main():
         bc = {"train_agreement": bc_step(upper, S, M, K, 0.0)[1],
               "held_out_agreement": bc_step(upper, *held, 0.0)[1] if held else None,
               "mpc_hold_rate": hold_rate, "alpha": cfg.upper_init_alpha}
-    torch.save({"upper": upper.state_dict(), "rows": cols, "config": cfg.to_dict(), "demos": demos, "bc": bc}, out)
+    torch.save({"upper": upper.state_dict(), "rows": cols, "config": cfg.to_dict(), "demos": demos, "bc": bc,
+                "scenario": scenario}, out)
     print(f"saved {out}: train agreement {bc['train_agreement']:.1%}"
           + (f", held-out {bc['held_out_agreement']:.1%}" if held else "")
           + f" (always holding would agree {hold_rate:.0%}), alpha {cfg.upper_init_alpha}")

@@ -14,11 +14,11 @@ from .state import upper_obs
 
 
 class UpperDecisionMixin:
-    def _upper_state(self, tracker, q, w, v, ped_counts, ped_delays):
+    def _upper_state(self, tracker, q, w, v, ped_counts, ped_delays, bike_q, bike_w):
         return upper_obs(self.cfg, self.plan, phase_k=tracker.k, g_elapsed=tracker.g_elapsed, q=q, w=w, v=v,
                          ped_counts=ped_counts, ped_delays=ped_delays,
                          t_ped_elapsed=tracker.ped_elapsed if tracker.ped_active else 0.0,
-                         n_bike=0, d_bike=0.0, weights=self.weights)
+                         bike_q=bike_q, bike_w=bike_w, weights=self.weights)
 
     def _select_phase(self, s_up, mask, obs, ped_counts, ped_delays):
         """Phase k of the next option. Sets self._choice = (teacher_k, source) for the transition."""

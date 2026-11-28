@@ -9,21 +9,55 @@ or with a JSON file passed as  --config file.json .
 import json
 from dataclasses import asdict, dataclass
 
+# Fields of the pedestrian-only version (branch main-pedestrian-only) that no longer exist.
+_TIMING = "the clearance times now come from configs/set_parameters.py (hrl/common/scenario.py)"
+_BIKE = "the cyclist backbone is now the repo's cyclist model (bike_v_max, bike_k, bike_dmin, ...)"
+_SEED = ("an episode's seed now sets both SUMO's seed and the vehicle arrivals, and each use has its own "
+         "seed block (hrl/runner.py SEED_BASE), so training traffic always differs from evaluation traffic")
+REMOVED_FIELDS = {"yellow_time": _TIMING, "all_red_time": _TIMING,
+                  "bike_v_des": _BIKE, "bike_T": _BIKE, "bike_s0": _BIKE,
+                  "vary_train_vehicles": _SEED, "vehicle_seed_offset": _SEED}
+
 
 @dataclass
 class HACConfig:
     # ---------------------------------------------------------------- run
     run_name: str = "phase1"
     episodes: int = 300
+    # Episode ep's seed is its use's block + base_seed + ep: training 0, Stage 0 10000, MPC
+    # recording 20000 (hrl/runner.py). The seed sets SUMO's seed and the route generator's
+    # random_seed, so every episode has its own vehicles, pedestrians and cyclists. Evaluation uses
+    # 30000-30009 whatever base_seed is.
     base_seed: int = 0
-    # Vehicle arrivals (the route generator's random_seed). True: each train.py episode gets its own
-    # vehicles, random_seed = vehicle_seed_offset + episode seed, so the policy does not fit one traffic
-    # pattern. Evaluation, Stage 0 and MPC recording always keep the repo's fixed random_seed (1), the
-    # same traffic as the MPC/actuated runs. False: training uses random_seed 1 too (the old behaviour).
-    vary_train_vehicles: bool = True
-    vehicle_seed_offset: int = 100_000
-    # Pedestrian Poisson rates sampled per episode (repo: 0.01 Low, 0.04 Med, 0.08 High).
-    ped_demand_levels: tuple = (0.01, 0.04, 0.08)
+    # Pedestrian and cyclist Poisson rates cycled over the training episodes (repo labels: pedestrians
+    # 0.01 Low, 0.04 Med, 0.07 High; cyclists 0.01 Low, 0.02 Med, 0.03 High). Every pedestrian level
+    # is played at each cyclist level in turn. The signal set-up (ped_phasing, ped_subsetting and
+    # its clearance times) is the one in configs/set_parameters.py, as for the MPC.
+    ped_demand_levels: tuple = (0.01, 0.04, 0.07)
+    bike_demand_levels: tuple = (0.01, 0.02, 0.03)
+    # Training demand (hrl/env/demand.py). "sampled": every training, Stage 0 and MPC-recording
+    # episode draws its own demand: each approach's car volume, turning shares and lane use, each
+    # crossing's pedestrians in both directions, each approach's cyclists, and how each changes over
+    # the episode. "repo": the repo's generator at the ped_demand_levels x bike_demand_levels grid.
+    demand_source: str = "sampled"
+    # Peak volume of the busiest approach [veh/h]; 900 keeps the repo's evaluation demand (busiest
+    # approach 800) inside the range.
+    demand_veh_peak: tuple = (100.0, 900.0)
+    # Cap on the sum of the four approaches' peak volumes [veh/h] at medium (or lower) and at the top
+    # pedestrian / cyclist load, linear in between (load = mean position of ped and bike gamma in
+    # their ranges). Above the cap the other approaches are scaled down. From the saturation check of
+    # the repo's actuated program in Concurrent permitted_right (README, Training demand): equal flat
+    # demand on every approach is still served at 4 x 800 with medium and 4 x 600 with the top load.
+    # A symmetric draw is scaled down alike on every approach.
+    demand_veh_total_cap: tuple = (3200.0, 2400.0)
+    demand_ped_gamma: tuple = (0.005, 0.085)   # pedestrians as the repo's poisson_gamma_pedestrian (12 x gamma ped/s in all)
+    demand_bike_gamma: tuple = (0.005, 0.035)  # cyclists as the repo's poisson_gamma_bike (11.5 x gamma bikes/s in all)
+    demand_min_share: float = 0.1              # quietest approach or leg, as a share of the busiest
+    demand_turn_share: tuple = (0.05, 0.35)    # range of the left and of the right share of an approach's cars / cyclists
+    demand_through_shared_max: float = 0.5     # through cars starting on the shared right/through lane, up to
+    demand_diag_share: tuple = (0.0, 0.5)      # pedestrians on the diagonal walks
+    demand_profile_floor: tuple = (0.4, 1.0)   # lowest rate within an episode, as a share of its peak
+    demand_intervals: int = 6                  # time intervals per episode (the repo's 150 s)
     volume_type: str = "asymmetric"
     simulation_duration: int = 900          # s of vehicle/pedestrian demand (repo default)
     sumo_gui: bool = False                  # needs HAC_SUMO_BACKEND=traci (libsumo has no GUI)
@@ -45,8 +79,8 @@ class HACConfig:
     # ---------------------------------------------------------- timescales (Sec. 2)
     dt: float = 0.5                          # lower step = SUMO step [s]
     window: float = 5.0                      # upper window ΔT_s [s]
-    yellow_time: float = 5.0                 # repo Concurrent setting
-    all_red_time: float = 2.0                # repo Concurrent setting
+    # Yellow, all-red, flashing don't-walk and head-start times come from configs/set_parameters.py
+    # (hrl/common/scenario.py), so the HAC and the MPC play the same signal program.
     min_green: float = 5.0                   # Eq. 5i: no two transitions in a row -> one window
     ped_speed: float = 1.0                   # S_p in G_p (repo value) [m/s]
 
@@ -87,9 +121,18 @@ class HACConfig:
     idm_b_comf: float = 1.67                 # repo comf_acc
     rollout_brake: float = 5.0               # braking limit inside the rollout (SUMO decel)
     glosa_tau: float = 2.0                   # speed-tracking relaxation time [s]
-    bike_v_des: float = 5.0                  # cyclist placeholder (no cyclists in the network yet)
-    bike_T: float = 1.0
-    bike_s0: float = 1.0
+    # Cyclist backbone: the repo's cyclist model (M2SVCC Eq. 1-2) with the values of
+    # configs/set_parameters.py (max_spd, k, dmin, Ai, Bi, mass, max_acc, min_acc for "Bike").
+    bike_v_max: float = 5.5
+    bike_k: float = 1.09
+    bike_dmin: float = 2.2
+    bike_A: float = 500.0
+    bike_B: float = 0.08
+    bike_mass: float = 10.0
+    bike_tau: float = 0.5                    # relaxation time of the desired speed (the repo uses 0.5 s)
+    bike_a_max: float = 1.2
+    bike_b_max: float = 3.0
+    bike_b_comf: float = 1.5                 # stopping at a red line / yield point (not in the repo's model), TUNE
     residual_hidden: int = 64
     residual_scale: float = 2.0              # max |residual| [m/s^2]
     wm_K: int = 10                           # K-step unrolled loss (Sec. 4.4)
@@ -110,13 +153,18 @@ class HACConfig:
 
     # ------------------------------------------------------- rewards (Sec. 7)
     # Upper: r_upper = -scale * [alpha r_veh + beta r_ped + gamma r_bike] - lambda_cbf * sum corr^2
-    alpha: float = 0.25                      # repo weight(Vehicles/Pedestrians) default
-    beta: float = 0.75
-    gamma_bike: float = 0.0
+    # The weights are shares that sum to 1, as the preference-conditioned weights (drawn from a
+    # Dirichlet) do; the overall size of r_upper is set by upper_reward_scale. r_veh, r_ped and
+    # r_bike share one unit (halting road users x their mean wait, road-user-seconds of waiting
+    # per second), so equal shares charge every waiting second the same whoever waits. The same
+    # weights go into the MPC teacher's paras.
+    alpha: float = 1 / 3
+    beta: float = 1 / 3
+    gamma_bike: float = 1 / 3
     upper_reward_scale: float = 1e-3         # TUNE
     upper_reward_mode: str = "integrated"    # "integrated" over the option, or "end_of_window"
     lambda_cbf: float = 0.01                 # TUNE
-    preference_conditioned: bool = False     # append (alpha, beta, gamma) to S_upper and sample per episode
+    preference_conditioned: bool = False     # append (alpha, beta, gamma) to S_upper and sample them per episode
     # Lower (Guo et al. 2021 units: metres)
     w_f: float = 4.5                         # ICE fuel weight (Guo et al.)
     w_e: float = 0.15                        # EV energy weight, TUNE
@@ -159,6 +207,8 @@ class HACConfig:
 
     def update(self, overrides: dict):
         for key, value in overrides.items():
+            if key in REMOVED_FIELDS:
+                raise KeyError(f"Config field {key} was removed: {REMOVED_FIELDS[key]}")
             if not hasattr(self, key):
                 raise KeyError(f"Unknown config field: {key}")
             current = getattr(self, key)

@@ -1,10 +1,15 @@
 """Joint lane-rollout world model (Sec. 4).
 
-Every approach lane is one row of a batch; road users in a row are ordered front
-(index 0) to back, padded at the end. Positions x are front-bumper positions
-relative to the stop line (x < 0 before the line). One call advances all rows
-synchronously with the kinematics of Sec. 4.3; the rollout is written in torch so
-the same code serves inference (no_grad) and the K-step residual training (Sec. 4.4).
+Every approach lane (car lanes, then bike lanes) is one row of a batch; road users in a row
+are ordered front (index 0) to back, padded at the end. Positions x are front-bumper
+positions relative to the stop line (x < 0 before the line). One call advances all rows
+synchronously with the kinematics of Sec. 4.3; the rollout is written in torch so the same
+code serves inference (no_grad) and the K-step residual training (Sec. 4.4).
+
+Road-user types: CAVs follow the reference controller (IDM + GLOSA), HDVs IDM plus a learned
+residual, cyclists (on bike lanes or in a car lane) the repo's cyclist model (M2SVCC Eq. 1-2,
+as in environment/single_intersection.py) plus their own learned residual, with the
+cyclists' own acceleration, braking and speed limits.
 """
 from dataclasses import dataclass
 
@@ -80,12 +85,25 @@ class LaneWorldModel(nn.Module):
         inter = torch.where(has_l, (s_star / torch.clamp(gap, min=0.1)) ** 2, torch.zeros_like(v))
         return c.a_max * (1 - (torch.clamp(v, min=0) / c.idm_v0) ** c.idm_delta - inter)
 
-    def _bike_ftl(self, v, gap, has_l):
-        """Placeholder follow-the-leader desired-speed rule; replace with M2SVCC Eq. 1-2."""
+    def _bike_model(self, v, gap, has_l, virt, length):
+        """The repo's cyclist model (M2SVCC Eq. 1-2, environment/single_intersection.py): desired
+        speed k (d_c - d_min) from the centre distance d_c to the leader, capped at v_max, relaxed
+        over bike_tau, plus the repulsion -A exp(-gap / B) / mass. No leader: accelerate to v_max.
+
+        The repo's model has no signal response (its prediction only caps positions at the stop
+        line). Here a red stop line or a pedestrian yield point is a standing leader, and the
+        desired speed is also capped at sqrt(2 b_comf (gap - d_s)), the speed from which the
+        cyclist can still stop there at bike_b_comf; with the following rule alone it would start
+        braking only about 7 m before the line."""
         c = self.cfg
-        v_target = torch.where(has_l, torch.clamp(torch.relu(gap - c.bike_s0) / c.bike_T, max=c.bike_v_des),
-                               torch.full_like(v, c.bike_v_des))
-        return v_target - v
+        d_c = gap + length                                   # centre distance for two equal lengths
+        v_des = torch.clamp(c.bike_k * (d_c - c.bike_dmin), min=0.0, max=c.bike_v_max)
+        v_stop = torch.sqrt(2 * c.bike_b_comf * torch.clamp(gap - c.d_s, min=0.0))
+        v_des = torch.where(virt, torch.minimum(v_des, v_stop), v_des)
+        v_des = torch.where(has_l, v_des, torch.full_like(v, c.bike_v_max))
+        repulse = torch.where(has_l, -c.bike_A * torch.exp(-torch.clamp(gap, min=0.0) / c.bike_B) / c.bike_mass,
+                              torch.zeros_like(v))
+        return (v_des - v) / c.bike_tau + repulse
 
     @staticmethod
     def features(st, gap, v_l, has_l, virt, red, v0):
@@ -104,7 +122,9 @@ class LaneWorldModel(nn.Module):
     def red_regime(self, st, code):
         """Lane red, or yellow and the road user can still stop (Sec. 4.2, 5.2)."""
         crossed = st.x >= 0
-        can_stop = (-st.x) >= st.v ** 2 / (2 * self.cfg.b_max) + self.cfg.d_s
+        b = torch.where(st.vtype == TYPE_BIKE, torch.full_like(st.v, self.cfg.bike_b_max),
+                        torch.full_like(st.v, self.cfg.b_max))
+        can_stop = (-st.x) >= st.v ** 2 / (2 * b) + self.cfg.d_s
         return (~crossed) & ((code == RED) | ((code == YELLOW) & can_stop))
 
     # ------------------------------------------------------------ dynamics
@@ -129,17 +149,19 @@ class LaneWorldModel(nn.Module):
             v_tgt = torch.clamp(d / torch.clamp(t_to_green, min=dt), max=c.idm_v0)
             a_cav = torch.where(need, torch.minimum(a_cf, (v_tgt - st.v) / c.glosa_tau), a_idm)
 
-        a_hdv, a_bike = a_idm, self._bike_ftl(st.v, gap, has_l)
+        a_hdv, a_bike = a_idm, self._bike_model(st.v, gap, has_l, virt, st.length)
         if use_residual:
             f = self.features(st, gap, v_l, has_l, virt, red, c.idm_v0)
             a_hdv = a_hdv + self.res_hdv(f)
             a_bike = a_bike + self.res_bike(f)
 
+        bike = st.vtype == TYPE_BIKE
         a = torch.where(st.vtype == TYPE_CAV, a_cav, torch.where(st.vtype == TYPE_HDV, a_hdv, a_bike))
-        a = torch.clamp(a, -c.rollout_brake, c.a_max)
+        a = torch.where(bike, torch.clamp(a, -c.bike_b_max, c.bike_a_max), torch.clamp(a, -c.rollout_brake, c.a_max))
         a_eff = torch.maximum(a, -st.v / dt)               # stop inside the step, never reverse
         x_new = st.x + st.v * dt + 0.5 * a_eff * dt * dt
         v_new = torch.relu(st.v + a_eff * dt)
+        v_new = torch.where(bike, torch.clamp(v_new, max=c.bike_v_max), v_new)
         x_new = torch.where(red, torch.minimum(x_new, torch.zeros_like(x_new)), x_new)
 
         if forced is not None:                              # teacher-forced road users (training)

@@ -26,6 +26,7 @@ def fake_teacher(phase, epsilon=0.0):
     t.epsilon, t.rng = epsilon, np.random.default_rng(0)
     t.counts = {"mpc": 0, "noise": 0, "fallback": 0}
     t.n_invalid = 0
+    t.n_phases = N                                           # Concurrent: the all-walk phase 8 is not an action
     t._solve = lambda network_state: phase
     return t
 

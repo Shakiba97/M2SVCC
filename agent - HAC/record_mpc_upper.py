@@ -12,8 +12,8 @@ random and nothing is trained, as at the start of training.
 
 Needs the GAMS Python API next to torch/traci/sumolib (pip install gamsapi matching /opt/gams).
 Writes runs/<run>/mpc_upper_demos.pt (rows + per-episode summary) and repo-format results
-files under runs/<run>/mpc_upper_results/. Seeds are 20000 + base_seed + episode, apart from
-the training seeds (base_seed + episode) and Stage 0 (10000 + ...).
+files under runs/<run>/mpc_upper_results/. Seeds are 20000 + base_seed + episode, a block of
+their own (hrl/runner.py SEED_BASE), apart from training, Stage 0 and evaluation.
 """
 import os
 import time
@@ -21,10 +21,8 @@ import time
 import torch
 
 from common_cli import parser, setup
-from hrl.runner import build_agents, run_episode
+from hrl.runner import build_agents, episode_demand, episode_seed, run_episode
 from hrl.upper.mpc_teacher import MpcPhaseTeacher
-
-SEED_OFFSET = 20_000
 
 
 def main():
@@ -38,17 +36,20 @@ def main():
     args = p.parse_args()
     cfg, run_dir = setup(args)
     out = args.out or os.path.join(run_dir, "mpc_upper_demos.pt")
-    data = {"rows": [], "episodes": [], "config": cfg.to_dict(), "epsilon": args.epsilon}
-    if os.path.exists(out):
-        if not args.append:
-            raise SystemExit(f"{out} exists; pass --append to add episodes or --out for a new file")
-        data = torch.load(out, weights_only=False)
-    first = len(data["episodes"])
 
     # Record only: the lower level stays random and neither SAC is updated.
     cfg.lower_warmup_transitions = 10 ** 12
     cfg.upper_warmup_transitions = 10 ** 12
-    _, lower, upper, wm = build_agents(cfg)
+    plan, lower, upper, wm = build_agents(cfg)
+    scenario = plan.scenario.name
+    data = {"rows": [], "episodes": [], "config": cfg.to_dict(), "epsilon": args.epsilon, "scenario": scenario}
+    if os.path.exists(out):
+        if not args.append:
+            raise SystemExit(f"{out} exists; pass --append to add episodes or --out for a new file")
+        data = torch.load(out, weights_only=False)
+        if data.get("scenario") != scenario:
+            raise SystemExit(f"{out} was recorded with signal set-up {data.get('scenario')}, not {scenario}")
+    first = len(data["episodes"])
     wm_path = args.world_model or os.path.join(run_dir, "world_model.pt")
     if os.path.exists(wm_path):
         wm.load_state_dict(torch.load(wm_path))
@@ -58,11 +59,12 @@ def main():
 
     results_dir = os.path.join(run_dir, "mpc_upper_results")
     for ep in range(first, first + args.episodes):
-        seed = SEED_OFFSET + cfg.base_seed + ep
-        ped = cfg.ped_demand_levels[ep % len(cfg.ped_demand_levels)]
+        seed = episode_seed(cfg, "mpc_record", ep)
+        ped, bike, demand = episode_demand(cfg, "mpc_record", ep)
         t0 = time.time()
         stats = run_episode(cfg, run_dir, f"mpc_upper_{ep}", seed, ped, lower=lower, upper=upper, world_model=wm,
-                            training=True, episode=0, results_dir=results_dir, record_upper=True,
+                            training=True, episode=0, results_dir=results_dir, record_upper=True, bike_gamma=bike,
+                            demand=demand,
                             teacher_factory=lambda paras, env, s=seed: MpcPhaseTeacher(
                                 paras, env, cfg, epsilon=args.epsilon, seed=s))
         rows = stats.pop("upper_rows")

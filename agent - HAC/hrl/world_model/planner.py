@@ -6,8 +6,8 @@ the lanes out; and returns each CAV's window-end target s_ref. Also predicts pha
 windows 2..H_w and runs the optional upper lookahead.
 
 WorldModelPlanner is mixed into HACController (hac_loop.py) and uses its attributes:
-cfg, plan, wm, upper, tracker, weights, training, episode, n_window, n_yellow,
-n_all_red, and _upper_state (from UpperDecisionMixin).
+cfg, plan, wm, upper, tracker, weights, training, episode, n_window and _upper_state
+(from UpperDecisionMixin).
 """
 import copy
 
@@ -15,7 +15,7 @@ import numpy as np
 import torch
 
 from ..upper.signal_plan import GREEN
-from .rollout import BIG, TYPE_CAV, TYPE_HDV, LaneState
+from .rollout import BIG, TYPE_BIKE, TYPE_CAV, TYPE_HDV, LaneState
 
 
 class WorldModelPlanner:
@@ -27,8 +27,9 @@ class WorldModelPlanner:
         return "hold"
 
     def _lane_batch(self, obs):
+        """One row per road lane: the car lanes (plan.lane_ids), then the bike lanes."""
         rows = []
-        for j in range(len(self.plan.lane_ids)):
+        for j in range(len(self.plan.road_lane_ids)):
             sel = np.where(obs["lane"] == j)[0] if len(obs["ids"]) else np.zeros(0, int)
             before = sel[obs["x"][sel] < 0]
             crossed = sel[obs["x"][sel] >= 0]
@@ -46,7 +47,7 @@ class WorldModelPlanner:
         for b, order in enumerate(rows):
             for n, i in enumerate(order):
                 x[b, n], v[b, n], L[b, n], wait[b, n] = obs["x"][i], obs["v"][i], obs["L"][i], obs["wait"][i]
-                vt[b, n] = TYPE_CAV if obs["is_cav"][i] else TYPE_HDV
+                vt[b, n] = TYPE_CAV if obs["is_cav"][i] else (TYPE_BIKE if obs["is_bike"][i] else TYPE_HDV)
                 valid[b, n] = True
                 links[b, n] = obs["link"][i] if obs["x"][i] < 0 else -1
                 where[obs["ids"][i]] = (b, n)
@@ -84,14 +85,23 @@ class WorldModelPlanner:
         none = ~green.any(0)
         return torch.where(none, torch.full_like(gs, T * self.cfg.dt + self.cfg.window), gs)
 
-    def _predicted_upper(self, st, tracker, ped_counts, ped_delays):
+    @staticmethod
+    def _row_stats(st):
+        """Per row: halting road users before the line, their mean waiting time, mean speed."""
         before = st.valid & (st.x < 0)
         n = before.sum(1).clamp(min=1).float()
-        q = (before & (st.v < 0.1)).sum(1).float().numpy()
-        w = (torch.where(before, st.wait, torch.zeros_like(st.wait)).sum(1) / n).numpy()
+        q = (before & (st.v < 0.1)).sum(1).float()
+        w = torch.where(before, st.wait, torch.zeros_like(st.wait)).sum(1) / n
         v = torch.where(before.any(1), torch.where(before, st.v, torch.zeros_like(st.v)).sum(1) / n,
-                        torch.full((st.x.shape[0],), self.cfg.v_max)).numpy()
-        return self._upper_state(tracker, q, w, v, ped_counts, ped_delays)
+                        torch.full((st.x.shape[0],), float("nan")))
+        return q, w, v
+
+    def _predicted_upper(self, st, tracker, ped_counts, ped_delays):
+        J = len(self.plan.lane_ids)
+        q, w, v = self._row_stats(st)
+        v = torch.nan_to_num(v[:J], nan=self.cfg.v_max)
+        return self._upper_state(tracker, q[:J].numpy(), w[:J].numpy(), v.numpy(), ped_counts, ped_delays,
+                                 q[J:].numpy(), w[J:].numpy())
 
     def _advance_prediction(self, tracker, ped_counts, ped_delays, k, schedule, n_clear):
         """Tracker, pedestrian counts N_m and mean waits D_m at the end of the option: a crossing
@@ -124,7 +134,7 @@ class WorldModelPlanner:
                 _, _, state = self.wm.rollout(state, codes, ya, yx, self._green_start(codes, state), use_glosa=False)
                 k = self.upper.act(self._predicted_upper(state, tracker, peds, delays), tracker.mask(),
                                    deterministic=True)
-            sched, n_clear = self.plan.option_schedule(prev, k, self.n_window, self.n_yellow, self.n_all_red)
+            sched, n_clear = self.plan.option_schedule(prev, k, self.n_window)
             seq.append((k, sched, n_clear))
             tracker, peds, delays = self._advance_prediction(tracker, peds, delays, k, sched, n_clear)
             prev = k
@@ -155,20 +165,20 @@ class WorldModelPlanner:
         st, links, _ = self._lane_batch(obs)
         best, best_score = None, -np.inf
         for k in np.flatnonzero(mask):
-            sched, n_clear = self.plan.option_schedule(self.tracker.k, int(k), self.n_window, self.n_yellow, self.n_all_red)
+            sched, n_clear = self.plan.option_schedule(self.tracker.k, int(k), self.n_window)
             codes = self._codes(sched, links)
             ya, yx = self._yield(sched, links, codes.numpy(), ped_counts)
             _, _, end = self.wm.rollout(st, codes, ya, yx, self._green_start(codes, st), use_glosa=True)
             tr, peds, delays = self._advance_prediction(self.tracker, ped_counts, ped_delays, int(k), sched, n_clear)
             s_next = self._predicted_upper(end, tr, peds, delays)
             d = len(sched) * self.cfg.dt
-            before = end.valid & (end.x < 0)
-            n = before.sum(1).clamp(min=1).float()
-            q = (before & (end.v < 0.1)).sum(1).float()
-            w = torch.where(before, end.wait, torch.zeros_like(end.wait)).sum(1) / n
-            veh = float((q * w).sum()) * d
+            J = len(self.plan.lane_ids)
+            q, w, _ = self._row_stats(end)
+            veh = float((q[:J] * w[:J]).sum()) * d
+            bike = float((q[J:] * w[J:]).sum()) * d
             ped = sum(peds[c] * delays[c] for c in peds) * d
-            r = -self.cfg.upper_reward_scale * (self.weights[0] * veh + self.weights[1] * ped)
+            a, b, g = self.weights
+            r = -self.cfg.upper_reward_scale * (a * veh + b * ped + g * bike)
             score = r + self.cfg.gamma_up ** (d / self.cfg.window) * float(self.upper.value(s_next, tr.mask())[0])
             if score > best_score:
                 best, best_score = int(k), score

@@ -50,15 +50,17 @@ class ModelBuffer:
             order = [crossed[np.argmin(frame["x"][crossed])]] + order
         return [frame["ids"][i] for i in order]
 
-    def sample_index(self, K, require_type=(TYPE_HDV, TYPE_BIKE), n_lanes=12):
+    def sample_index(self, K, require_type=(TYPE_HDV, TYPE_BIKE)):
+        """(episode, start frame, lane) of every K-step window with an HDV or cyclist before the line,
+        over all road lanes (car and bike lanes)."""
         idx = []
         for e, frames in enumerate(self.episodes):
             for t in range(0, len(frames) - K, 2):
                 fr = frames[t]
-                for lane in range(n_lanes):
+                for lane in np.unique(fr["lane"]):
                     m = (fr["lane"] == lane) & (fr["x"] < 0) & np.isin(fr["type"], require_type)
                     if m.any():
-                        idx.append((e, t, lane))
+                        idx.append((e, t, int(lane)))
         return idx
 
     def build_batch(self, items, K):

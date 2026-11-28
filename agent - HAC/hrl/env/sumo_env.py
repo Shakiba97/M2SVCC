@@ -10,10 +10,14 @@ ones used for the MPC and actuated runs. Differences:
   * SUMO runs through libsumo unless HAC_SUMO_BACKEND=traci (hrl/common/paths.py); the first
     start() of a process prints the SUMO version and warns if it is not cfg.sumo_version;
   * close() only closes this run's SUMO;
-  * per-vehicle tracking in odometer coordinates: x = position relative to the stop line,
-    kept after the vehicle crosses so the lower level can run to L_exit.
+  * per-road-user tracking in odometer coordinates: x = position relative to the stop line,
+    kept after the road user crosses so the lower level can run to L_exit. Car lanes and bike
+    lanes are tracked (obs["lane"] indexes plan.road_lane_ids); cyclists are flagged is_bike;
+  * the signal set-up is the one in configs/set_parameters.py (hrl/common/scenario.py), and the
+    Exclusive cyclist lane-change rule of apply_control_commands is applied every step.
 """
 import os
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import traci
@@ -21,31 +25,31 @@ from sumolib import checkBinary
 
 from ..common import paths  # noqa: F401  (sys.path setup)
 from environment.single_intersection import SingleIntersection
-from ..common.paths import NETWORK_DIR
+from ..common.scenario import Scenario
 from ..upper.signal_plan import GREEN, SignalPlan, char_code
-from ..world_model.rollout import TYPE_CAV, TYPE_HDV
-
-PROGRAM_CFG = {
-    "hrl": "single_intersection_multi_scale_Concurrent.sumocfg",
-    "actuated": "single_intersection_actuated.sumocfg",
-}
+from ..world_model.rollout import TYPE_BIKE, TYPE_CAV, TYPE_HDV
 
 
 class HRLIntersection(SingleIntersection):
     _version_reported = False
 
-    def __init__(self, paras, cfg, run_dir, label):
+    def __init__(self, paras, cfg, run_dir, label, demand=None):
+        """demand: a hrl/env/demand.py Demand that replaces the repo generator's traffic (None keeps it)."""
         self.sim_dir = os.path.join(run_dir, "sim")
         os.makedirs(self.sim_dir, exist_ok=True)
         self.route_file = os.path.join(self.sim_dir, f"routes_{label}.rou.xml")
+        self.scenario = Scenario.from_paras(paras)
         super().__init__(paras, route_file=self.route_file)
-        if paras["ped_phasing"] != "Concurrent":
-            raise ValueError("Phase I uses the 8-phase Concurrent program (set ped_phasing = 'Concurrent').")
+        if demand is not None:
+            from .demand import write_routes
+            cav_ids, hdv_ids, veh_id_with_ev = write_routes(demand, paras, self.route_file)
+            paras["cav_ids"], paras["hdv_ids"], paras["veh_id_with_ev"] = cav_ids["all"], hdv_ids["all"], veh_id_with_ev
         self.cfg, self.label = cfg, label
         self.tls = next(iter(self.network_graph))
-        self.plan = SignalPlan(self.network_graph, self.tls)
+        self.plan = SignalPlan(self.network_graph, self.scenario, self.tls, dt=cfg.dt)
         self.queue_file = os.path.join(self.sim_dir, f"queues_{label}.xml")
         self.trip_file = os.path.join(self.sim_dir, f"tripinfo_{label}.xml")
+        self.ssm_file = os.path.join(self.sim_dir, f"ssm_{label}.xml")
         self.tracked = {}            # vid -> {"lane", "s_stop", "link", "on_lane"}
         self.controlled = set()      # CAVs currently under RL speed control
         self.cav_ids = paras["cav_ids"]
@@ -59,14 +63,20 @@ class HRLIntersection(SingleIntersection):
 
     # ------------------------------------------------------------------ lifecycle
     def start(self, program="hrl"):
+        """program: "hrl" (the HAC sets every step's signal), "cyclic" (the fixed-time Stage 0
+        baseline sets it, hrl/env/baseline.py) or "actuated" (the repo's actuated program;
+        Concurrent only, the Exclusive network has none)."""
         cfg = self.cfg
         if cfg.sumo_gui and traci.isLibsumo():
             raise SystemExit("sumo_gui needs the TraCI backend: rerun with HAC_SUMO_BACKEND=traci")
+        if not self.scenario.has_program(program):
+            raise SystemExit(f"{self.scenario.name} has no {program} program ({self.scenario.sumocfg(program)})")
         cmd = [checkBinary("sumo-gui" if cfg.sumo_gui else "sumo"),
-               "-c", os.path.join(NETWORK_DIR, PROGRAM_CFG[program]),
+               "-c", self.scenario.sumocfg(program),
                "--seed", str(self.paras["sumo_seed"]),
                "--route-files", self.route_file,    # replaces the .sumocfg's shared route file
                "--queue-output", self.queue_file, "--tripinfo-output", self.trip_file,
+               "--device.ssm.file", self.ssm_file,  # cyclist / vehicle conflicts (the vTypes carry SSM devices)
                "--step-length", str(cfg.dt), "--no-step-log", "true", "--verbose", "false",
                "--no-warnings", "true", "--start"]
         if cfg.ballistic:
@@ -75,7 +85,7 @@ class HRLIntersection(SingleIntersection):
         if program == "actuated":
             # The actuated tlLogic writes detector output to a file named "NULL" next to the
             # config (a tracked repo file); point it into this run's folder instead.
-            with open(os.path.join(NETWORK_DIR, "single_intersection.add_actuated.xml")) as f:
+            with open(self.scenario.config_file("actuated", "additional-files")) as f:
                 add = f.read().replace('value="NULL"', f'value="{os.path.join(self.sim_dir, "detectors.xml")}"')
             add_path = os.path.join(self.sim_dir, "actuated.add.xml")
             with open(add_path, "w") as f:
@@ -140,11 +150,11 @@ class HRLIntersection(SingleIntersection):
         """
         state = traci.trafficlight.getRedYellowGreenState(self.tls)
         on_lane = {}
-        for j, lane in enumerate(self.plan.lane_ids):
+        for j, lane in enumerate(self.plan.road_lane_ids):
             for vid in traci.lane.getLastStepVehicleIDs(lane):
                 on_lane[vid] = j
         present = set(traci.vehicle.getIDList())
-        ids, lane, x, v, acc, length, code, wait, link, odo = [], [], [], [], [], [], [], [], [], []
+        ids, lane, x, v, acc, length, code, wait, link, odo, bike = [], [], [], [], [], [], [], [], [], [], []
         exited, exited_kin = [], {}
         for vid in list(self.tracked) + [i for i in on_lane if i not in self.tracked]:
             if vid not in present:
@@ -153,6 +163,8 @@ class HRLIntersection(SingleIntersection):
                 continue
             dist_driven = traci.vehicle.getDistance(vid)
             tr = self.tracked.setdefault(vid, {})
+            if "bike" not in tr:
+                tr["bike"] = traci.vehicle.getVehicleClass(vid) == "bicycle"
             if vid in on_lane:
                 lnk, d_stop = -1, None
                 for tls_id, lidx, d, _ in traci.vehicle.getNextTLS(vid):
@@ -160,7 +172,7 @@ class HRLIntersection(SingleIntersection):
                         lnk, d_stop = lidx, d
                         break
                 if d_stop is None:
-                    lane_id = self.plan.lane_ids[on_lane[vid]]
+                    lane_id = self.plan.road_lane_ids[on_lane[vid]]
                     d_stop = self.plan.lane_length[lane_id] - traci.vehicle.getLanePosition(vid)
                 tr.update(lane=on_lane[vid], s_stop=dist_driven + d_stop, link=lnk, on_lane=True)
             else:
@@ -182,6 +194,7 @@ class HRLIntersection(SingleIntersection):
             link.append(lk)
             code.append(char_code(state[lk]) if lk >= 0 else GREEN)
             odo.append(dist_driven)
+            bike.append(tr["bike"])
         arr = lambda a, t=float: np.asarray(a, dtype=t)  # noqa: E731
         return {"ids": ids, "index": {vid: i for i, vid in enumerate(ids)}, "exited": exited,
                 "exited_kin": exited_kin,
@@ -189,6 +202,7 @@ class HRLIntersection(SingleIntersection):
                 "wait": arr(wait), "link": arr(link, np.int64), "code": arr(code, np.int64), "odo": arr(odo),
                 "is_cav": np.array([vid in self.cav_ids for vid in ids], dtype=bool),
                 "is_ev": np.array([vid in self.ev_ids for vid in ids], dtype=bool),
+                "is_bike": np.array(bike, dtype=bool),
                 "state_string": state}
 
     def leaders(self, obs, vids, lookahead=250.0):
@@ -258,7 +272,8 @@ class HRLIntersection(SingleIntersection):
         return None
 
     def lane_stats(self, obs):
-        """q_j (halting vehicles), w_j (mean waiting time), v_j (mean speed) per approach lane."""
+        """q_j (halting road users), w_j (mean waiting time), v_j (mean speed) per car lane.
+        Cyclists riding in a car lane count in it, as SUMO reports them."""
         J = len(self.plan.lane_ids)
         q, w, v = np.zeros(J), np.zeros(J), np.full(J, self.cfg.v_max)
         for j, lane in enumerate(self.plan.lane_ids):
@@ -268,6 +283,17 @@ class HRLIntersection(SingleIntersection):
             if sel.any():
                 w[j] = float(obs["wait"][sel].mean())
         return q, w, v
+
+    def bike_stats(self, obs):
+        """q_n (halting cyclists) and w_n (their lane's mean waiting time) per bike lane."""
+        J, nb = len(self.plan.lane_ids), len(self.plan.bike_lane_ids)
+        q, w = np.zeros(nb), np.zeros(nb)
+        for b, lane in enumerate(self.plan.bike_lane_ids):
+            q[b] = traci.lane.getLastStepHaltingNumber(lane)
+            sel = (obs["lane"] == J + b) & (obs["x"] < 0) if len(obs["ids"]) else np.zeros(0, bool)
+            if sel.any():
+                w[b] = float(obs["wait"][sel].mean())
+        return q, w
 
     def pedestrian_stats(self, network_state):
         """N_m waiting pedestrians and D_m their mean waiting time, per crossing."""
@@ -295,16 +321,33 @@ class HRLIntersection(SingleIntersection):
                 traci.vehicle.setSpeedMode(vid, 31)
 
     def frame_types(self, obs):
-        return np.array([TYPE_CAV if vid in self.controlled else TYPE_HDV for vid in obs["ids"]], dtype=np.int64)
+        return np.array([TYPE_CAV if vid in self.controlled else (TYPE_BIKE if b else TYPE_HDV)
+                         for vid, b in zip(obs["ids"], obs["is_bike"])], dtype=np.int64)
+
+    def bike_lane_change_control(self, sumo_index):
+        """The cyclist lane-change rule of the repo's apply_control_commands (Exclusive only):
+        no lane changes on the approach, and inside the junction only during the all-walk phase."""
+        if self.scenario.phasing != "Exclusive":
+            return
+        present = set(traci.vehicle.getIDList())
+        for bike_id in self.paras["bike_ids"]:
+            if bike_id not in present:
+                continue
+            inside = traci.vehicle.getLaneID(bike_id).startswith(":")
+            mode = 0b011001000000 if inside and sumo_index == self.scenario.exclusive_phase else 0
+            traci.vehicle.setLaneChangeMode(bike_id, mode)
 
     # ------------------------------------------------------------------ results
     def get_average_delay_endtime(self, file):
         """SingleIntersection's trip averages, but an average over no finished trips is nan instead
         of a ZeroDivisionError: an early training episode can stall all traffic until run_episode's
         time cap. trips_completed is the number of vehicles that finished (tripinfo entries)."""
-        import xml.etree.ElementTree as ET
-        self.trips_completed = sum(1 for e in ET.parse(file).getroot() if e.tag == "tripinfo")
+        trips = [e.get("id") for e in ET.parse(file).getroot() if e.tag == "tripinfo"]
+        # The repo tells cyclists by "bike" in their id (flows "WE-bike" etc.).
+        self.trips_completed = sum(1 for i in trips if "bike" not in i)
+        self.bike_trips_completed = len(trips) - self.trips_completed
         self.waiting_time_avg = self.lost_time_avg = self.lost_time_avg_ped = float("nan")
+        self.lost_time_avg_bike = self.waiting_time_avg_bike = float("nan")
         try:
             super().get_average_delay_endtime(file)
         except ZeroDivisionError:
@@ -314,11 +357,19 @@ class HRLIntersection(SingleIntersection):
                   "vehicle waiting time and time loss are nan")
 
     def get_average_queue_length_endtime(self, file):
-        self.queue_avg = float("nan")
+        self.queue_avg = self.queue_avg_bike = float("nan")
         try:
             super().get_average_queue_length_endtime(file)
         except ZeroDivisionError:   # no queue intervals were written
             pass
+
+    def conflicts(self):
+        """(bike-bike, bike-vehicle, vehicle-vehicle) conflicts from this run's SSM output, counted
+        as in the repo's get_number_of_conflicts."""
+        try:
+            return self.get_number_of_conflicts(self.ssm_file, self.tls)
+        except (OSError, ET.ParseError):
+            return float("nan"), float("nan"), float("nan")
 
     def write_results(self, path, extra=None):
         """Same lines as the repo's performance_results (so the figure scripts can parse them)."""
@@ -327,6 +378,7 @@ class HRLIntersection(SingleIntersection):
         self.get_average_queue_length_endtime(self.queue_file)
         self.get_average_phase_duration([], [], "hrl")
         plt.close("all")
+        _, self.bike_veh_conflicts, self.veh_veh_conflicts = self.conflicts()
         ct = "hrl"
         p = self.paras
         n_ice_cav = max(len(p["veh_id_with_ev"]["cav_ice"]), 1)
@@ -341,10 +393,16 @@ class HRLIntersection(SingleIntersection):
             f"average waiting time for {ct} scenario (in s): {self.waiting_time_avg}",
             f"average time loss for {ct} scenario (in s): {self.lost_time_avg}",
             f"average queue length for {ct} scenario (in m): {self.queue_avg}",
+            f"average bike (sep+int) waiting time for {ct} scenario (in s): {self.waiting_time_avg_bike}",
+            f"average bike (sep+int) time loss for {ct} scenario (in s): {self.lost_time_avg_bike}",
+            f"average bike (sep) queue length for {ct} scenario (in m): {self.queue_avg_bike}",
             f"average pedestrian time loss for {ct} scenario (in s): {self.lost_time_avg_ped}",
             f"number of right-turn conflicts between vehicles and pedestrians: {self.right_turn_conflicts_measure()}",
+            f"number of conflicts between vehicles and cyclists: {self.bike_veh_conflicts}",
+            f"number of conflicts between vehicles and vehicles: {self.veh_veh_conflicts}",
             f"number of CAVs passing through the specific intersection in {ct} scenario: {len(p['cav_ids'])}",
             f"number of pedestrians passing through the specific intersection in {ct} scenario: {len(p['ped_ids'])}",
+            f"number of Bikes passing through the specific intersection (sep) in {ct} scenario: {len(p['bike_ids'])}",
             f"The time of simulation termination in {ct} scenario: {self.sim_step * self.cfg.dt}",
             f"average phase lengths:  {self.phase_avg}",
             f"number of times each phase happened: {self.phase_ntimes}",

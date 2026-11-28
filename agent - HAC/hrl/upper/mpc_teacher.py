@@ -9,9 +9,11 @@ not -1:
     [k, k, ...]        hold k (k = current phase)
     [-1, k2, ...]      switch to k2 (HAC inserts the yellow + all-red itself)
 
-SUMO indices 0..7 are the HAC phases k (upper/signal_plan.py), so no mapping is needed.
-The teacher is only consulted when more than one phase is legal (HACController asks it
-after the G_p / min-green mask), and the MPC objective uses the same (alpha, beta) as r_upper.
+SUMO indices 0..n_phases-1 are the HAC phases k (upper/signal_plan.py; 8 is the all-walk
+phase, Exclusive only), so no mapping is needed. The MPC model is the one MpcAgent picks for
+the signal set-up in configs/set_parameters.py (slower_Bikes_<set-up>.gms). The teacher is
+only consulted when more than one phase is legal (HACController asks it after the G_p /
+min-green mask), and the MPC objective uses the same (alpha, beta, gamma) as r_upper.
 
 Needs the GAMS Python API (import gams) and GAMS in /opt/gams (the path MpcAgent uses).
 """
@@ -21,8 +23,6 @@ import sys
 import time
 
 import numpy as np
-
-from .signal_plan import NUM_PHASES
 
 
 def mpc_plan_to_phase(plan):
@@ -39,18 +39,19 @@ class MpcPhaseTeacher:
 
     def __init__(self, paras, env, cfg, epsilon=0.0, seed=0):
         if cfg.preference_conditioned:
-            raise ValueError("the MPC teacher uses fixed (alpha, beta); set preference_conditioned=False")
+            raise ValueError("the MPC teacher uses fixed (alpha, beta, gamma); set preference_conditioned=False")
         try:
             from agent.mpc_agent import MpcAgent
         except ImportError as e:
             raise ImportError("the MPC teacher needs the GAMS Python API (import gams): install gamsapi in this "
                               "environment, matching the GAMS version in /opt/gams") from e
-        # Same vehicle / pedestrian weights as r_upper (also what the MPC results files are named by).
-        paras["weight(Vehicles/Pedestrians)"] = (cfg.alpha, cfg.beta)
+        # Same vehicle / pedestrian / cyclist weights as r_upper (also what the MPC results files are named by).
+        paras["weight(Vehicles/Pedestrians/Bikes)"] = (cfg.alpha, cfg.beta, cfg.gamma_bike)
         with contextlib.redirect_stdout(io.StringIO()):
             self.mpc = MpcAgent(paras, "unified_four_legs_three_lanes")
             self.mpc.clear_redundant_gams_files()
         self.paras, self.tls = paras, env.tls
+        self.n_phases = env.plan.n_phases
         self.epsilon = epsilon
         self.rng = np.random.default_rng(seed)
         self.counts = {"mpc": 0, "noise": 0, "fallback": 0}
@@ -84,8 +85,8 @@ class MpcPhaseTeacher:
         """Returns (phase to apply, the MPC's legal phase or -1, source: mpc / noise / fallback)."""
         legal = np.flatnonzero(mask)
         teacher_k = self._solve(network_state)
-        if teacher_k is not None and not (0 <= teacher_k < NUM_PHASES and mask[teacher_k] > 0):
-            self.n_invalid += 1                      # e.g. the exclusive pedestrian phase (index 8)
+        if teacher_k is not None and not (0 <= teacher_k < self.n_phases and mask[teacher_k] > 0):
+            self.n_invalid += 1                      # e.g. the all-walk phase (index 8) under Concurrent
             teacher_k = None
         if teacher_k is None:
             k, source = (current_k if mask[current_k] > 0 else int(legal[0])), "fallback"
