@@ -27,7 +27,8 @@ LOG_FIELDS = ["episode", "seed", "ped_gamma", "sim_steps", "wall_s", "veh_waitin
               "cbf_infeasible", "red_infeasible", "red_light_violations", "sumo_overrides", "min_gap", "gap_below_d0_new_leader",
               "gap_below_d0_same_leader", "sumo_overrides_stopline", "sumo_overrides_junction", "sumo_overrides_other",
               "collisions", "teleports", "mean_goal_shortfall", "lower_q_loss", "lower_alpha", "upper_q_loss",
-              "upper_alpha", "wm_loss", "lower_buffer", "upper_buffer"]  ## columns of train_log.csv  (one row per episode)
+              "upper_alpha", "wm_loss", "lower_buffer", "upper_buffer", "leader_junction_foes", "leader_bad_gaps",
+              "nonfinite_transitions", "veh_trips_completed"]  ## columns of train_log.csv  (one row per episode)
 
 
 def main():
@@ -39,14 +40,17 @@ def main():
     args = p.parse_args()
     cfg, run_dir = setup(args)
     if args.init_upper:
-        cfg.upper_init = os.path.abspath(args.init_upper)
+        cfg.upper_init = os.path.abspath(args.init_upper)  ## to know that a warm start is active. When it is: - there are no random-phase episodes - the actor is frozen for the first 3 episodes
     ck_dir = os.path.join(run_dir, "checkpoints")
     os.makedirs(ck_dir, exist_ok=True)
-    plan, lower, upper, wm = build_agents(cfg)
+    
+    ## signal plan, lower sac, upper sac, lane world model
+    plan, lower, upper, wm = build_agents(cfg)  
 
-    start = 0
-    latest = os.path.join(ck_dir, "latest.pt")
+    start = 0 # starting episode
+    latest = os.path.join(ck_dir, "latest.pt")  #If you type `--resume`and and latest.pt exists latest would be the starting point
     if args.resume and os.path.exists(latest):
+        ### resuming (not a new run)
         ck = load_checkpoint(latest, lower, upper, wm)
         start = ck["episode"] + 1
         if not cfg.upper_init and ck["config"].get("upper_init"):
@@ -54,6 +58,7 @@ def main():
             cfg.upper_init = ck["config"]["upper_init"]
         print(f"resumed from {latest} at episode {start} (replay buffers start empty)")
     else:
+        ### new run, load the Stage 0 world model
         wm_path = args.world_model or os.path.join(run_dir, "world_model.pt")
         if os.path.exists(wm_path):
             wm.load_state_dict(torch.load(wm_path))
@@ -61,6 +66,7 @@ def main():
         else:
             print("WARNING: no Stage 0 world model found; HDV residuals start at zero (pure IDM backbone)")
         if cfg.upper_init:
+        ### new run, MPC warm-start of the upper level
             init = torch.load(cfg.upper_init, weights_only=False)
             upper.load_state_dict(init["upper"])
             agree = init.get("bc", {}).get("held_out_agreement")
@@ -68,6 +74,7 @@ def main():
             print(f"MPC warm start: upper SAC from {cfg.upper_init} (held-out agreement with the MPC {agree}, "
                   f"alpha {float(upper.alpha.detach()):.3g}); no random-phase episodes, "
                   f"actor frozen for the first {cfg.upper_actor_freeze_episodes} episodes")
+    ### adding MPC transitions to buffer (in both new and resumed runs(replay buffer is empty at resumed at first so mpc helps))
     if cfg.upper_init and cfg.upper_init_preload:
         if os.path.exists(cfg.upper_init):
             upper.buffer.add_batch(**torch.load(cfg.upper_init, weights_only=False)["rows"])
@@ -76,34 +83,47 @@ def main():
             print(f"WARNING: {cfg.upper_init} not found; B_upper starts empty")
     cfg.save(os.path.join(run_dir, "config.json"))
 
-    model_buffer = ModelBuffer(cfg.wm_buffer_episodes)
-    b_model_path = os.path.join(run_dir, "b_model.pt")
+    ### add the world model trajectories to the buffer ( the world model will be keeping fine-tuned during training and this would be their first set of data in the replay buffer for them)
+    model_buffer = ModelBuffer(cfg.wm_buffer_episodes) ### creates an empty store for world-model training data
+    b_model_path = os.path.join(run_dir, "b_model.pt") ### the trajectory data generated at stage 0
     if os.path.exists(b_model_path):
         model_buffer.episodes = torch.load(b_model_path, weights_only=False)[-cfg.wm_buffer_episodes:]
 
+    ### open the log
     log_path = os.path.join(run_dir, "train_log.csv")
     new_log = not os.path.exists(log_path) or start == 0
     with open(log_path, "w" if new_log else "a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=LOG_FIELDS, extrasaction="ignore")
         if new_log:
             writer.writeheader()
+
+        ## per episode loop
         for ep in range(start, cfg.episodes):
+            ### per-episode setup (seeds, time, etc.)
             seed = cfg.base_seed + ep
             ped = cfg.ped_demand_levels[ep % len(cfg.ped_demand_levels)]
+            veh_seed = cfg.vehicle_seed_offset + seed if cfg.vary_train_vehicles else None
             t0 = time.time()
+
+            ### run one episode, the core of the train.py
+            ### stats = a Python dictionary holding one episode's summary numbers: delays, fuel, safety counts, reward totals, losses and so on. It's built in three layers while the episode runs and just after it ends. train.py then writes it as one row of train_log.csv and prints a few of its values.
             stats = run_episode(cfg, run_dir, "train", seed, ped, lower=lower, upper=upper, world_model=wm,
-                                training=True, episode=ep, model_buffer=model_buffer)
+                                training=True, episode=ep, model_buffer=model_buffer, vehicle_seed=veh_seed)
+            
             # World-model fine-tuning on B_model (Sec. 6.3), N_model-spaced steps of this episode.
             n_wm = cfg.wm_finetune_steps * max(1, stats["sim_steps"] // cfg.wm_finetune_every)
             hist = train_residuals(wm, model_buffer, cfg, n_wm, log_every=0, printer=lambda *_: None)
             stats["wm_loss"] = sum(hist[-20:]) / len(hist[-20:]) if hist else ""
             stats.update(episode=ep, wall_s=round(time.time() - t0, 1),
                          lower_buffer=lower.buffer.size, upper_buffer=upper.buffer.size)
-            writer.writerow(stats)
+            writer.writerow(stats) ### writes the stats row into log
             f.flush()
-            print(f"ep {ep:4d} seed {seed} ped {ped}: veh TL {stats['veh_time_loss']:.1f}s  ped TL "
+
+            ## print during training
+            print(f"ep {ep:4d} seed {seed} vehicles {stats['vehicle_seed']} ped {ped}: veh TL {stats['veh_time_loss']:.1f}s  ped TL "
                   f"{stats['ped_time_loss']:.1f}s  fuel {stats['fuel_cav_mg']:.1f}  CBF {stats['cbf_intervention_rate']:.2%}"
                   f"  red viol {stats['red_light_violations']}  coll {stats['collisions']}  ({stats['wall_s']}s)")
+            
             save_checkpoint(latest, lower, upper, wm, cfg, ep)
             if (ep + 1) % cfg.checkpoint_every == 0:
                 save_checkpoint(os.path.join(ck_dir, f"ep_{ep:04d}.pt"), lower, upper, wm, cfg, ep)

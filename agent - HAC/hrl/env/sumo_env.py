@@ -51,8 +51,10 @@ class HRLIntersection(SingleIntersection):
         self.cav_ids = paras["cav_ids"]
         self.ev_ids = paras["veh_id_with_ev"]["cav_ev"] | paras["veh_id_with_ev"]["hdv_ev"]
         self.sim_step = 0
-        self.stats = {"collisions": 0, "teleports": 0}
+        # leader_junction_foes / leader_bad_gaps: getLeader results that leaders() replaces (see there)
+        self.stats = {"collisions": 0, "teleports": 0, "leader_junction_foes": 0, "leader_bad_gaps": 0}
         self.teleported = set()      # SUMO teleports jump vehicles across the junction (not red running)
+        self._link_routes = {}       # signal link index -> its lanes in driving order
         self._current_index = None
 
     # ------------------------------------------------------------------ lifecycle
@@ -93,6 +95,22 @@ class HRLIntersection(SingleIntersection):
             traci.trafficlight.setProgram(self.tls, "actuated_program")
         else:
             self.set_phase(0)
+        self._link_routes = self._read_link_routes()
+
+    def _read_link_routes(self):
+        """Lanes of each signal link in driving order: approach lane, internal lane(s), exit lane.
+        A left turn with a waiting point inside the junction has two internal lanes (e.g. :1_15_0, :1_23_0)."""
+        out = {}
+        for idx, conns in enumerate(traci.trafficlight.getControlledLinks(self.tls)):
+            if not conns:
+                continue
+            in_lane, out_lane, via = conns[0]
+            lanes = [in_lane]
+            while via and via not in lanes:
+                lanes.append(via)
+                via = next((lk[4] for lk in traci.lane.getLinks(via) if lk[4]), "")
+            out[idx] = lanes + [out_lane]
+        return out
 
     def close(self):
         traci.close()
@@ -174,7 +192,20 @@ class HRLIntersection(SingleIntersection):
                 "state_string": state}
 
     def leaders(self, obs, vids, lookahead=250.0):
-        """Bumper gap, speed and last acceleration of each vehicle's leader."""
+        """Bumper gap, speed and last acceleration of each vehicle's leader: the nearest vehicle
+        ahead on its own path (its lane, then the internal and exit lanes of its signal link).
+
+        getLeader can instead return a junction foe: a vehicle inside the intersection whose path
+        crosses the ego's, which SUMO's car following treats as a leader so that the ego yields.
+        SUMO then stops looking, so a real leader further along the path is not reported, and the
+        foe's gap is not a distance along the ego's lane: TraCI clamps it to 0, except that a foe
+        whose back is still on the first internal lane of a two-part left turn while its front is
+        on the exit edge leaks SUMO's "stop at the crossing point" code -DBL_MAX (MSLink and TraCI
+        Vehicle::getLeader, the same in SUMO 1.16 and 1.26). For a foe (counted in
+        leader_junction_foes), or a leader whose gap is not a distance (leader_bad_gaps), the
+        nearest vehicle ahead on the ego's path is used instead. Yielding to crossing traffic is
+        left to SUMO's right-of-way check, which cav_speed_mode = 31 keeps.
+        """
         n = len(vids)
         has, gap, vl, al = np.zeros(n, bool), np.full(n, np.inf), np.zeros(n), np.zeros(n)
         self.last_leader_ids = [None] * n
@@ -183,15 +214,48 @@ class HRLIntersection(SingleIntersection):
             if not res or res[0] == "":
                 continue
             lid, g = res
+            bumper = g + traci.vehicle.getMinGap(vid)   # SUMO's gap excludes the ego minGap
+            route = self._route_ahead(vid)
+            foe = traci.vehicle.getLaneID(lid) not in route
+            if foe or not np.isfinite(g) or g < -1e3:
+                self.stats["leader_junction_foes" if foe else "leader_bad_gaps"] += 1
+                found = self._first_on_route(vid, route, lookahead)
+                if found is None:
+                    continue
+                lid, bumper = found
             self.last_leader_ids[i] = lid
             has[i] = True
-            gap[i] = g + traci.vehicle.getMinGap(vid)   # SUMO's gap excludes the ego minGap
+            gap[i] = bumper
             if lid in obs["index"]:
                 j = obs["index"][lid]
                 vl[i], al[i] = obs["v"][j], obs["a"][j]
             else:
                 vl[i], al[i] = traci.vehicle.getSpeed(lid), traci.vehicle.getAcceleration(lid)
         return has, gap, vl, al
+
+    def _route_ahead(self, vid):
+        """The vehicle's lane followed by the lanes after it on its signal link's path."""
+        lane = traci.vehicle.getLaneID(vid)
+        route = self._link_routes.get(self.tracked.get(vid, {}).get("link", -1), ())
+        return route[route.index(lane):] if lane in route else [lane]
+
+    def _first_on_route(self, vid, route, lookahead):
+        """(id, bumper gap) of the nearest vehicle ahead of vid along route (route[0] = vid's lane)."""
+        s_ego = traci.vehicle.getLanePosition(vid)
+        offset = 0.0
+        for lane in route:
+            best = None
+            for oid in traci.lane.getLastStepVehicleIDs(lane):
+                front = offset + traci.vehicle.getLanePosition(oid)
+                if oid != vid and front > s_ego and (best is None or front < best[1]):
+                    best = (oid, front)
+            if best is not None:
+                g = best[1] - traci.vehicle.getLength(best[0]) - s_ego
+                return (best[0], g) if g <= lookahead else None
+            offset += traci.lane.getLength(lane)
+            if offset - s_ego > lookahead:
+                break
+        return None
 
     def lane_stats(self, obs):
         """q_j (halting vehicles), w_j (mean waiting time), v_j (mean speed) per approach lane."""
@@ -234,6 +298,28 @@ class HRLIntersection(SingleIntersection):
         return np.array([TYPE_CAV if vid in self.controlled else TYPE_HDV for vid in obs["ids"]], dtype=np.int64)
 
     # ------------------------------------------------------------------ results
+    def get_average_delay_endtime(self, file):
+        """SingleIntersection's trip averages, but an average over no finished trips is nan instead
+        of a ZeroDivisionError: an early training episode can stall all traffic until run_episode's
+        time cap. trips_completed is the number of vehicles that finished (tripinfo entries)."""
+        import xml.etree.ElementTree as ET
+        self.trips_completed = sum(1 for e in ET.parse(file).getroot() if e.tag == "tripinfo")
+        self.waiting_time_avg = self.lost_time_avg = self.lost_time_avg_ped = float("nan")
+        try:
+            super().get_average_delay_endtime(file)
+        except ZeroDivisionError:
+            pass   # averages assigned before the division by zero are kept, the rest stay nan
+        if self.trips_completed == 0:
+            print(f"WARNING: no vehicle finished its trip by t = {self.sim_step * self.cfg.dt:.0f} s; "
+                  "vehicle waiting time and time loss are nan")
+
+    def get_average_queue_length_endtime(self, file):
+        self.queue_avg = float("nan")
+        try:
+            super().get_average_queue_length_endtime(file)
+        except ZeroDivisionError:   # no queue intervals were written
+            pass
+
     def write_results(self, path, extra=None):
         """Same lines as the repo's performance_results (so the figure scripts can parse them)."""
         import matplotlib.pyplot as plt

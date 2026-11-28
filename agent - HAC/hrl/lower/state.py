@@ -1,19 +1,20 @@
 """S_lower (Sec. 3.3), normalised to O(1).
 
-Additions to the methodology's vector, needed because a phase change inserts a 7 s
+Addition to the methodology's vector, needed because a phase change inserts a 7 s
 clearance before the phase-pure window (see README): g_next (ego link green in the
-selected phase k) and tau_clear (clearance time left). g_lane is the ego link's actual
+selected phase k). The clearance time left needs no feature of its own: every option ends
+with the 5 s window, so it is max(0, tau_win - window). g_lane is the ego link's actual
 right-of-way now, which is what gates the distance term m_t.
 """
 import numpy as np
 
 from ..common.encoding import one_hot
 
-LOWER_DIM = 20
+LOWER_DIM = 19
 
 
 def lower_obs(cfg, *, d_stop, v, gap, has_lead, v_lead, a_lead, phase_k, tau_win, g_lane, u_goal, ds_ref,
-              is_ev, g_next, tau_clear):
+              is_ev, g_next):
     n = len(v)
     out = np.zeros((n, LOWER_DIM), np.float32)
     if n == 0:
@@ -31,5 +32,4 @@ def lower_obs(cfg, *, d_stop, v, gap, has_lead, v_lead, a_lead, phase_k, tau_win
     out[:, 16] = np.clip(ds_ref, -100, 100) / 50.0
     out[:, 17] = np.where(is_ev, 0.0, 1.0)            # delta_ego: 0 = EV, 1 = ICE
     out[:, 18] = g_next
-    out[:, 19] = tau_clear / max(cfg.yellow_time + cfg.all_red_time, 1e-6)
     return out

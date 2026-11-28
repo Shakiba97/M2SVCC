@@ -62,7 +62,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             "sumo_overrides", "min_gap", "r_lower_sum", "r_upper_sum", "upper_decisions", "phase_changes",
             "goal_shortfall_sum", "goal_count", "masked_decisions", "gap_below_d0_new_leader",
             "gap_below_d0_same_leader", "sumo_overrides_stopline", "sumo_overrides_junction",
-            "sumo_overrides_other")}
+            "sumo_overrides_other", "nonfinite_transitions")}
         self.stats["min_gap"] = np.inf
         self.losses = {}
         self.violation_log = []
@@ -147,7 +147,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                         rewards[vid] += float(rg[0])
                         self.stats["goal_shortfall_sum"] += float(short[0])
                         self.stats["goal_count"] += 1
-            s_up = self._upper_state(self.tracker, q, w, vlane, ped_counts)
+            s_up = self._upper_state(self.tracker, q, w, vlane, ped_counts, ped_delays)
             mask = self.tracker.mask()
             self._finish_option(s_up, mask, done=False)
             k = self._select_phase(s_up, mask, obs, ped_counts, ped_delays)
@@ -156,7 +156,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                 self.stats["phase_changes"] += 1
             self.option = Option(k=k, schedule=sched, n_clear=n_clear, s_upper=s_up, mask=mask,
                                  teacher_k=self._choice[0], source=self._choice[1])
-            self.option.targets = self.compute_targets(obs, ped_counts, k, sched, n_clear, zone)
+            self.option.targets = self.compute_targets(obs, ped_counts, ped_delays, k, sched, n_clear, zone)
         opt = self.option
 
         # Apply this step's signal before anything reacts to it, and use the state in force
@@ -185,7 +185,6 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         gated = crossed | (code == GREEN) | ((code == YELLOW) & committed)
         red_active = (~crossed) & ~committed & ((code == RED) | ((code == YELLOW) & stoppable))
         tau_win = (len(opt.schedule) - opt.ptr) * dt
-        tau_clear = max(0, opt.n_clear - opt.ptr) * dt
         g_next = np.array([crossed[m] or self.plan.link_green_in_phase(opt.k, int(links[m])) for m in range(n)], float)
         u_goal = np.array([vid in opt.targets for vid in zone_ids], float)
         ds_ref = np.array([opt.targets[vid] - obs["odo"][i] if vid in opt.targets else 0.0
@@ -197,10 +196,12 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         alp = np.array([lead[vid][3] for vid in zone_ids], float)
         vec = lower_obs(cfg, d_stop=d_stop, v=v, gap=gp, has_lead=hl, v_lead=vlp, a_lead=alp, phase_k=opt.k,
                         tau_win=tau_win, g_lane=gated.astype(float), u_goal=u_goal, ds_ref=ds_ref, is_ev=is_ev,
-                        g_next=g_next, tau_clear=tau_clear)
+                        g_next=g_next)
         phi = goal_potential(cfg, u_goal=u_goal, ds_ref=ds_ref, v_ego=v, tau_win=tau_win) if n else np.zeros(0)
 
-        # (4) store last step's transitions
+        # (4) store last step's transitions. One non-finite reward or state in B_lower turns the
+        # SAC's weights into NaN at its next update, for good, so such a transition is dropped
+        # and counted (nonfinite_transitions) instead of stored.
         if self.training and self.pending:
             S, A, R, S2, D = [], [], [], [], []
             for vid, p in self.pending.items():
@@ -209,10 +210,15 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                 if cfg.potential_shaping:
                     phi2 = 0.0 if done else phi[zone_ids.index(vid)]
                     r += cfg.gamma_lo * phi2 - p["phi"]
+                s2 = p["vec"] if done else vec[zone_ids.index(vid)]
+                if not (np.isfinite(r) and np.isfinite(p["vec"]).all() and np.isfinite(s2).all()):
+                    self.stats["nonfinite_transitions"] += 1
+                    continue
                 S.append(p["vec"]); A.append([p["a_raw"]]); R.append(r)
-                S2.append(p["vec"] if done else vec[zone_ids.index(vid)]); D.append(float(done))
-            self.lower.buffer.add_batch(s=S, a=A, r=R, s2=S2, done=D)
-        self.stats["r_lower_sum"] += sum(rewards.values())
+                S2.append(s2); D.append(float(done))
+            if S:
+                self.lower.buffer.add_batch(s=S, a=A, r=R, s2=S2, done=D)
+        self.stats["r_lower_sum"] += sum(r for r in rewards.values() if np.isfinite(r))
         for vid in obs["exited"]:
             env.release(vid)
             self.committed.discard(vid)
@@ -279,6 +285,8 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         s["mean_goal_shortfall"] = s["goal_shortfall_sum"] / max(s["goal_count"], 1)
         s["collisions"] = env.stats["collisions"]
         s["teleports"] = env.stats["teleports"]
+        s["leader_junction_foes"] = env.stats["leader_junction_foes"]
+        s["leader_bad_gaps"] = env.stats["leader_bad_gaps"]
         s.update(self.losses)
         s["violation_log"] = self.violation_log
         return s

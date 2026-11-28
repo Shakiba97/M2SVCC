@@ -1,5 +1,12 @@
 """Signal-plan lookups for the Phase I 8-phase Concurrent program.
 
+This file is the HAC's reference card for the traffic light. It answers four kinds of question:
+
+- which lanes and crossings each of the 8 green phases serves;
+- where each phase's yellow and the all-red sit in SUMO's list of signal states;
+- which signal state SUMO shows at each 0.5 s step of an option;
+- how long pedestrians need (G_p).
+
 Everything is read from the same SUMO files the simulation loads, so the
 phase -> lane (A, Eq. 5e) and phase -> crossing (B, Eq. 5f) lookups cannot drift
 from the network:

@@ -16,6 +16,12 @@ class HACConfig:
     run_name: str = "phase1"
     episodes: int = 300
     base_seed: int = 0
+    # Vehicle arrivals (the route generator's random_seed). True: each train.py episode gets its own
+    # vehicles, random_seed = vehicle_seed_offset + episode seed, so the policy does not fit one traffic
+    # pattern. Evaluation, Stage 0 and MPC recording always keep the repo's fixed random_seed (1), the
+    # same traffic as the MPC/actuated runs. False: training uses random_seed 1 too (the old behaviour).
+    vary_train_vehicles: bool = True
+    vehicle_seed_offset: int = 100_000
     # Pedestrian Poisson rates sampled per episode (repo: 0.01 Low, 0.04 Med, 0.08 High).
     ped_demand_levels: tuple = (0.01, 0.04, 0.08)
     volume_type: str = "asymmetric"
@@ -51,8 +57,15 @@ class HACConfig:
     v_max: float = 13.0                      # speed limit / vType maxSpeed
     control_range: float = 200.0             # repo communication_range [m]
     L_exit: float = 30.0                     # lower episode ends this far past the stop line [m]
-    # "symmetric": a_raw = tanh * a_max (Sec. 3.4).  "full": tanh mapped to [a_min, a_max].
-    lower_action_range: str = "symmetric"
+    # Range of the lower policy's a_raw (y = tanh output):
+    #   "asymmetric": [a_min, a_max], y < 0 scaled by b_max and y >= 0 by a_max, so y = 0 is a_raw = 0.
+    #                 The policy can request every deceleration the CBF can apply, so it is only
+    #                 charged w_s for corrections it could have avoided.
+    #   "symmetric":  a_raw = tanh * a_max (Sec. 3.4), [-3, 3]; corrections below -3 are unavoidable
+    #                 but still charged.
+    #   "full":       tanh mapped linearly to [a_min, a_max]; y = 0 is a_raw = -0.75.
+    # The range is saved with the lower weights; loading a checkpoint switches to the range it was trained with.
+    lower_action_range: str = "asymmetric"
 
     # ------------------------------------------------------------- CBF (Sec. 5)
     # TUNE (0 < gamma_c <= 1). tests/test_cbf.py: with leaders braking at b_max the headway

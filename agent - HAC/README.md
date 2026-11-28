@@ -128,9 +128,11 @@ These are implementation choices; each is a config flag or a single place in the
    phase-pure windows. One upper action is therefore an *option* = clearance (only when
    the phase changes) + a 5 s phase-pure window. The upper bootstrap is discounted by
    `gamma_up ** (duration / 5 s)` (SMDP), and the window-end target is set for the end of
-   the option. Because the lower level also acts during the clearance, `S_lower` gets two
-   extra features: `g_next` (ego link green in the selected phase) and `tau_clear`.
-   `g_lane` is the ego link's actual right-of-way now, which is what gates `m_t`.
+   the option. Because the lower level also acts during the clearance, `S_lower` gets one
+   extra feature: `g_next` (ego link green in the selected phase). The clearance time left
+   is not a separate feature: every option ends with the 5 s window, so it equals
+   max(0, τ_win − 5 s) and `tau_win` already carries it. `g_lane` is the ego link's actual
+   right-of-way now, which is what gates `m_t`.
 2. **CBF γ_c and the h_stop backstop.** The methodology does not give γ_c. `tests/test_cbf.py`
    shows that with leaders braking at b_max the headway barrier alone keeps gap ≥ d_0 at
    γ_c = 0.2 but not at 0.5 (1.81 m) or 1.0 (collision). Defaults: `gamma_c = 0.5` with the
@@ -138,21 +140,44 @@ These are implementation choices; each is a config flag or a single place in the
    The red barrier reproduces Sec. 5.2: d_s = 0 overshoots by 0.14 m, d_s = 0.5 stops 0.36 m short.
 3. **Gaps are bumper-to-bumper** everywhere (CBF, IDM, S_lower Δs); d_0 = 2 m (SUMO minGap).
    The target cap `s_lead − L_lead − d_0 − τ_h v` is the same quantity.
-4. **r_ped** is read as Σ_m N_m · D_m (pedestrians waiting for crossing m × their mean wait).
+4. **A CAV's leader is the nearest vehicle ahead on its own path** (its lane, then the internal
+   and exit lanes of its signal link). TraCI's `getLeader` can instead return a *junction foe*:
+   a vehicle inside the intersection whose path crosses the CAV's. SUMO's car following treats
+   such a vehicle as a leader so that the CAV yields, and stops searching there, so a real
+   leader further along the path is not reported. The foe's gap is not a distance along the
+   CAV's lane: TraCI clamps it to 0. One case escapes the clamp: a left-turner leaving the
+   junction whose front is on the exit edge while its back is still on the first of its two
+   internal lanes (the second is 3.5 m, the car 5 m). For it SUMO returns its internal code
+   −1.8 × 10³⁰⁸ ("stop at the crossing point", in `MSLink.cpp` and TraCI's
+   `Vehicle::getLeader`, the same in SUMO 1.16 and 1.26). The headway penalty squared that value
+   into an infinite reward, and the next update turned the lower SAC into NaN for good.
+   `HRLIntersection.leaders` replaces a foe, or a gap that is not a distance, by the nearest
+   vehicle ahead on the CAV's path. It counts them in `train_log.csv` as `leader_junction_foes`
+   and `leader_bad_gaps`. In a 120 s smoke run, 16% of lookups returned a foe. Yielding to
+   crossing traffic is left to SUMO (`cav_speed_mode = 31`). As a backstop, a lower transition
+   with a non-finite reward or state is dropped and counted (`nonfinite_transitions`).
+   `min_gap`, `gap_below_d0_*`, the headway terms and the CBF no longer react to crossing
+   vehicles, so these numbers from runs before 25 Nov 2026 are not comparable.
+5. **r_ped** is read as Σ_m N_m · D_m (pedestrians waiting for crossing m × their mean wait).
    In Sec. 3.2 `q_m^p` denotes the binary crossing permission; reading it that way would make
    r_upper penalise serving pedestrians.
-5. **r_upper integration.** `upper_reward_mode = "integrated"` (default) sums Σ q_j w_j Δt over
+6. **r_upper integration.** `upper_reward_mode = "integrated"` (default) sums Σ q_j w_j Δt over
    the option; `"end_of_window"` uses the window-end values × duration, the literal formula.
-6. **S_upper:** n_ped is a vector over the 4 crossings the 8 phases serve; `t_cycle` is the
-   time since phase 1 (SUMO index 0) last started; `n_bike = 0`.
-7. **CAV reference controller.** While GLOSA is active it handles the stop line, so its IDM
+7. **S_upper:** every road-user group enters as a count and a mean waiting time, the two
+   factors r_upper charges for it: q_j, w_j per lane; N_m, D_m per crossing, over the 4
+   crossings the 8 phases serve; n_bike, d_bike (both 0, no cyclists). `t_cycle` is left out:
+   phases are chosen acyclically, so no phase starts a cycle. The lookahead predicts D_m at
+   option end as 0 for a crossing the phase serves and D_m + option length elsewhere.
+   S_upper has 56 entries (52 before 27 Nov 2026), so earlier checkpoints and recorded MPC
+   demonstrations no longer load.
+8. **CAV reference controller.** While GLOSA is active it handles the stop line, so its IDM
    term follows real leaders only (otherwise IDM's virtual stopped vehicle makes the reference
    brake to a stop, and GLOSA has no effect). A hard stop-line hold stays as a backstop.
-8. **Signals are applied before control each step**, so the CBF sees the signal in force
+9. **Signals are applied before control each step**, so the CBF sees the signal in force
    during the step it controls.
-9. **Episode bookkeeping.** Lower transitions open at the end of the simulation are dropped
+10. **Episode bookkeeping.** Lower transitions open at the end of the simulation are dropped
    (truncations without an observed next state). CAVs leaving the control zone are terminal.
-10. **Ballistic SUMO update** (`ballistic = True`) so SUMO uses the CBF's kinematics.
+11. **Ballistic SUMO update** (`ballistic = True`) so SUMO uses the CBF's kinematics.
     MPC/actuated comparisons should use the same setting.
 
 ## Departures from the methodology
@@ -164,6 +189,15 @@ These are implementation choices; each is a config flag or a single place in the
    mean effect of Krauss `sigma = 1` dawdling) instead of learning it twice from half the data.
    The cyclist residual gets the same flag. World models saved with `res_red`/`res_green` no
    longer load.
+2. **Lower action range [a_min, a_max] instead of [−a_max, a_max] (Sec. 3.4).** With
+   `a_raw = tanh(·) · a_max` the policy cannot ask for braking harder than −3 m/s², while the
+   CBF brakes to −b_max = −4.5. Every correction below −3 (e.g. a yellow onset 16.5–24 m from the
+   line at 12 m/s, or a hard-braking leader) was then charged to the policy through w_s and to
+   the upper level through λ_cbf Σ corr², although no action could have avoided it. The default
+   `lower_action_range = "asymmetric"` scales the tanh output by b_max below 0 and by a_max
+   above it, so a zero output is still zero acceleration. `"symmetric"` restores Sec. 3.4.
+   The range is stored with the lower weights, so older checkpoints keep the range they were
+   trained with.
 
 ## Known limitations
 
@@ -177,7 +211,8 @@ These are implementation choices; each is a config flag or a single place in the
   the command on about 1–5% of lower steps. About half of those are at a red stop line,
   because SUMO stops 1.0 m short of the line and the CBF allows d_s = 0.5 m. The rest are
   junction yielding (not modelled by the CBF) and car following. Use `cav_speed_mode = 0` to
-  test the CBF alone.
+  test the CBF alone. Nothing then yields to crossing traffic, because the CBF has no
+  junction-conflict barrier and crossing vehicles are not leaders (Decision 4).
 - **Teleports** (SUMO default `time-to-teleport` 300 s) move starving vehicles across the
   junction and hide starvation in the delay metrics. They are counted (`teleports`) and
   excluded from `red_light_violations`. Use `--set time_to_teleport=-1` to disable.
@@ -199,8 +234,12 @@ the same lines as the repo's results, plus `HAC …` safety lines. To include th
 figure scripts under `Results/Concurrent figurs/`, add `hrl` to their
 `(?:multi_scale|actuated)` regex alternatives.
 
-Nothing outside this folder is modified. Vehicle arrivals use the repo's fixed
-`random_seed = 1`, and only the SUMO seed varies, exactly as in the MPC and actuated runs,
-so `seed(N)` means the same traffic in all three. Routes are generated the same way
+Nothing outside this folder is modified. In evaluation, Stage 0 and MPC recording, vehicle
+arrivals use the repo's fixed `random_seed = 1`, and only the SUMO seed varies, exactly as in
+the MPC and actuated runs, so `seed(N)` means the same traffic in all three. Training episodes
+(`train.py`) instead draw their own vehicles, `random_seed = vehicle_seed_offset + seed`
+(`vary_train_vehicles = True`), so the policy is not fitted to the single evaluation traffic
+pattern; their results files carry an extra `_vehseed(K)` tag. Set `vary_train_vehicles=false`
+for the old behaviour. Routes are generated the same way
 `main.py` generates them, into `environment/network_model/single_intersection.rou.xml`; its
 pedestrian rates follow the episode's pedestrian level, as with `main.py`.

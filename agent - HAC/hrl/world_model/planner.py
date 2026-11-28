@@ -84,30 +84,35 @@ class WorldModelPlanner:
         none = ~green.any(0)
         return torch.where(none, torch.full_like(gs, T * self.cfg.dt + self.cfg.window), gs)
 
-    def _predicted_upper(self, st, tracker, ped_counts):
+    def _predicted_upper(self, st, tracker, ped_counts, ped_delays):
         before = st.valid & (st.x < 0)
         n = before.sum(1).clamp(min=1).float()
         q = (before & (st.v < 0.1)).sum(1).float().numpy()
         w = (torch.where(before, st.wait, torch.zeros_like(st.wait)).sum(1) / n).numpy()
         v = torch.where(before.any(1), torch.where(before, st.v, torch.zeros_like(st.v)).sum(1) / n,
                         torch.full((st.x.shape[0],), self.cfg.v_max)).numpy()
-        return self._upper_state(tracker, q, w, v, ped_counts)
+        return self._upper_state(tracker, q, w, v, ped_counts, ped_delays)
 
-    def _advance_prediction(self, tracker, ped_counts, k, schedule, n_clear):
+    def _advance_prediction(self, tracker, ped_counts, ped_delays, k, schedule, n_clear):
+        """Tracker, pedestrian counts N_m and mean waits D_m at the end of the option: a crossing
+        green in phase k is cleared; elsewhere the same pedestrians wait the option's length longer."""
         tr = copy.copy(tracker)
         tr.begin_green(k, ped_counts)
         for p in range(len(schedule)):
             tr.advance(self.cfg.dt, p >= n_clear)
-        served = {c: (0 if self.plan.crossing_green(k, c) else n) for c, n in ped_counts.items()}
-        return tr, served
+        d = len(schedule) * self.cfg.dt
+        cleared = {c: self.plan.crossing_green(k, c) for c in ped_counts}
+        counts = {c: (0 if cleared[c] else n) for c, n in ped_counts.items()}
+        delays = {c: (ped_delays.get(c, 0.0) + d if counts[c] else 0.0) for c in ped_counts}
+        return tr, counts, delays
 
     @torch.no_grad()
-    def _plan_sequence(self, st, links, ped_counts, k1, sched1, n_clear1):
+    def _plan_sequence(self, st, links, ped_counts, ped_delays, k1, sched1, n_clear1):
         """Phases for windows 1..H_w: k1, then hold or the upper SAC applied to the rolled-out state."""
         seq = [(k1, sched1, n_clear1)]
         if self.cfg.H_w <= 1:
             return seq
-        tracker, peds = self._advance_prediction(self.tracker, ped_counts, k1, sched1, n_clear1)
+        tracker, peds, delays = self._advance_prediction(self.tracker, ped_counts, ped_delays, k1, sched1, n_clear1)
         state, prev = st, k1
         for _ in range(2, self.cfg.H_w + 1):
             if self.phase_prediction == "hold":
@@ -117,22 +122,23 @@ class WorldModelPlanner:
                 codes = self._codes(timeline, links)
                 ya, yx = self._yield(timeline, links, codes.numpy(), peds)
                 _, _, state = self.wm.rollout(state, codes, ya, yx, self._green_start(codes, state), use_glosa=False)
-                k = self.upper.act(self._predicted_upper(state, tracker, peds), tracker.mask(), deterministic=True)
+                k = self.upper.act(self._predicted_upper(state, tracker, peds, delays), tracker.mask(),
+                                   deterministic=True)
             sched, n_clear = self.plan.option_schedule(prev, k, self.n_window, self.n_yellow, self.n_all_red)
             seq.append((k, sched, n_clear))
-            tracker, peds = self._advance_prediction(tracker, peds, k, sched, n_clear)
+            tracker, peds, delays = self._advance_prediction(tracker, peds, delays, k, sched, n_clear)
             prev = k
         return seq
 
     @torch.no_grad()
-    def compute_targets(self, obs, ped_counts, k1, sched1, n_clear1, zone):
+    def compute_targets(self, obs, ped_counts, ped_delays, k1, sched1, n_clear1, zone):
         """s_ref for every zone CAV before the stop line: its predicted position at option end."""
         targets = {}
         cav_before = [i for i in zone if obs["x"][i] < 0]
         if not cav_before:
             return targets
         st, links, where = self._lane_batch(obs)
-        seq = self._plan_sequence(st, links, ped_counts, k1, sched1, n_clear1)
+        seq = self._plan_sequence(st, links, ped_counts, ped_delays, k1, sched1, n_clear1)
         timeline = [idx for _, sched, _ in seq for idx in sched]
         codes = self._codes(timeline, links)
         ya, yx = self._yield(timeline, links, codes.numpy(), ped_counts)
@@ -153,15 +159,15 @@ class WorldModelPlanner:
             codes = self._codes(sched, links)
             ya, yx = self._yield(sched, links, codes.numpy(), ped_counts)
             _, _, end = self.wm.rollout(st, codes, ya, yx, self._green_start(codes, st), use_glosa=True)
-            tr, peds = self._advance_prediction(self.tracker, ped_counts, int(k), sched, n_clear)
-            s_next = self._predicted_upper(end, tr, peds)
+            tr, peds, delays = self._advance_prediction(self.tracker, ped_counts, ped_delays, int(k), sched, n_clear)
+            s_next = self._predicted_upper(end, tr, peds, delays)
             d = len(sched) * self.cfg.dt
             before = end.valid & (end.x < 0)
             n = before.sum(1).clamp(min=1).float()
             q = (before & (end.v < 0.1)).sum(1).float()
             w = torch.where(before, end.wait, torch.zeros_like(end.wait)).sum(1) / n
             veh = float((q * w).sum()) * d
-            ped = sum(peds[c] * (ped_delays.get(c, 0.0) + d) for c in peds) * d
+            ped = sum(peds[c] * delays[c] for c in peds) * d
             r = -self.cfg.upper_reward_scale * (self.weights[0] * veh + self.weights[1] * ped)
             score = r + self.cfg.gamma_up ** (d / self.cfg.window) * float(self.upper.value(s_next, tr.mask())[0])
             if score > best_score:

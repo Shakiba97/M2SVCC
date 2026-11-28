@@ -5,22 +5,19 @@ from .signal_plan import NUM_PHASES
 
 
 class PhaseTracker:
-    """g_elapsed, the pedestrian-green timer and t_cycle, plus the action mask (Sec. 5.3)."""
+    """g_elapsed and the pedestrian-green timer, plus the action mask (Sec. 5.3)."""
 
     def __init__(self, cfg, plan):
         self.cfg, self.plan = cfg, plan
-        self.k, self.g_elapsed, self.gp, self.ped_elapsed, self.t_cycle = 0, 0.0, 0.0, 0.0, 0.0
+        self.k, self.g_elapsed, self.gp, self.ped_elapsed = 0, 0.0, 0.0, 0.0
         self.started = False
 
     def begin_green(self, k, ped_counts):
         if k != self.k or not self.started:
             self.k, self.g_elapsed, self.ped_elapsed, self.started = k, 0.0, 0.0, True
             self.gp = self.plan.min_ped_green(k, ped_counts, self.cfg.ped_speed)
-            if k == 0:
-                self.t_cycle = 0.0
 
     def advance(self, dt, green):
-        self.t_cycle += dt
         if green:
             self.g_elapsed += dt
             self.ped_elapsed += dt
