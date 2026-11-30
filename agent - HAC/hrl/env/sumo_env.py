@@ -154,7 +154,7 @@ class HRLIntersection(SingleIntersection):
             for vid in traci.lane.getLastStepVehicleIDs(lane):
                 on_lane[vid] = j
         present = set(traci.vehicle.getIDList())
-        ids, lane, x, v, acc, length, code, wait, link, odo, bike = [], [], [], [], [], [], [], [], [], [], []
+        ids, lane, x, v, acc, length, code, delay, link, odo, bike = [], [], [], [], [], [], [], [], [], [], []
         exited, exited_kin = [], {}
         for vid in list(self.tracked) + [i for i in on_lane if i not in self.tracked]:
             if vid not in present:
@@ -189,7 +189,8 @@ class HRLIntersection(SingleIntersection):
             v.append(traci.vehicle.getSpeed(vid))
             acc.append(traci.vehicle.getAcceleration(vid))
             length.append(traci.vehicle.getLength(vid))
-            wait.append(traci.vehicle.getWaitingTime(vid))
+            delay.append(traci.vehicle.getTimeLoss(vid) if self.cfg.upper_delay == "time_loss"
+                         else traci.vehicle.getWaitingTime(vid))
             lk = tr["link"] if tr["on_lane"] else -1
             link.append(lk)
             code.append(char_code(state[lk]) if lk >= 0 else GREEN)
@@ -199,7 +200,7 @@ class HRLIntersection(SingleIntersection):
         return {"ids": ids, "index": {vid: i for i, vid in enumerate(ids)}, "exited": exited,
                 "exited_kin": exited_kin,
                 "lane": arr(lane, np.int64), "x": arr(x), "v": arr(v), "a": arr(acc), "L": arr(length),
-                "wait": arr(wait), "link": arr(link, np.int64), "code": arr(code, np.int64), "odo": arr(odo),
+                "delay": arr(delay), "link": arr(link, np.int64), "code": arr(code, np.int64), "odo": arr(odo),
                 "is_cav": np.array([vid in self.cav_ids for vid in ids], dtype=bool),
                 "is_ev": np.array([vid in self.ev_ids for vid in ids], dtype=bool),
                 "is_bike": np.array(bike, dtype=bool),
@@ -271,29 +272,32 @@ class HRLIntersection(SingleIntersection):
                 break
         return None
 
+    @staticmethod
+    def _road_lane_stats(obs, j):
+        """Road lane j: halting road users before the line, all road users before the line, and
+        their mean delay (obs["delay"]). n * d is their total delay."""
+        sel = (obs["lane"] == j) & (obs["x"] < 0) if len(obs["ids"]) else np.zeros(0, bool)
+        if not sel.any():
+            return 0.0, 0.0, 0.0
+        return float((obs["v"][sel] < 0.1).sum()), float(sel.sum()), float(obs["delay"][sel].mean())
+
     def lane_stats(self, obs):
-        """q_j (halting road users), w_j (mean waiting time), v_j (mean speed) per car lane.
-        Cyclists riding in a car lane count in it, as SUMO reports them."""
+        """Per car lane: q_j halting road users, n_j road users before the line, d_j their mean
+        delay, v_j mean speed. Cyclists riding in a car lane count in it, as SUMO reports them."""
         J = len(self.plan.lane_ids)
-        q, w, v = np.zeros(J), np.zeros(J), np.full(J, self.cfg.v_max)
+        q, n, d, v = np.zeros(J), np.zeros(J), np.zeros(J), np.full(J, self.cfg.v_max)
         for j, lane in enumerate(self.plan.lane_ids):
-            q[j] = traci.lane.getLastStepHaltingNumber(lane)
+            q[j], n[j], d[j] = self._road_lane_stats(obs, j)
             v[j] = min(traci.lane.getLastStepMeanSpeed(lane), self.cfg.v_max)
-            sel = (obs["lane"] == j) & (obs["x"] < 0) if len(obs["ids"]) else np.zeros(0, bool)
-            if sel.any():
-                w[j] = float(obs["wait"][sel].mean())
-        return q, w, v
+        return q, n, d, v
 
     def bike_stats(self, obs):
-        """q_n (halting cyclists) and w_n (their lane's mean waiting time) per bike lane."""
+        """Per bike lane: q_n halting cyclists, n_n cyclists before the line, d_n their mean delay."""
         J, nb = len(self.plan.lane_ids), len(self.plan.bike_lane_ids)
-        q, w = np.zeros(nb), np.zeros(nb)
-        for b, lane in enumerate(self.plan.bike_lane_ids):
-            q[b] = traci.lane.getLastStepHaltingNumber(lane)
-            sel = (obs["lane"] == J + b) & (obs["x"] < 0) if len(obs["ids"]) else np.zeros(0, bool)
-            if sel.any():
-                w[b] = float(obs["wait"][sel].mean())
-        return q, w
+        q, n, d = np.zeros(nb), np.zeros(nb), np.zeros(nb)
+        for b in range(nb):
+            q[b], n[b], d[b] = self._road_lane_stats(obs, J + b)
+        return q, n, d
 
     def pedestrian_stats(self, network_state):
         """N_m waiting pedestrians and D_m their mean waiting time, per crossing."""

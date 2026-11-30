@@ -1,6 +1,10 @@
 """Command-line handling shared by the HAC scripts."""
 import argparse
 import os
+import random
+
+import numpy as np
+import torch
 
 import hrl  # noqa: F401  (sys.path setup)
 from hac_config import load_config
@@ -16,10 +20,19 @@ def parser(description):
     return p
 
 
+def seed_agents(seed):
+    """Seed the agents' random numbers: Python's random, NumPy's global generator and torch.
+    SUMO and the demand have their own seeds (hrl/runner.py), so this changes no traffic."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+
+
 def setup(args):
     cfg = load_config(args.config, args.set)
     if args.run_name:
         cfg.run_name = args.run_name
+    seed_agents(cfg.agent_seed)
     run_dir = os.path.join(HAC_DIR, "runs", cfg.run_name)
     os.makedirs(run_dir, exist_ok=True)
     return cfg, run_dir

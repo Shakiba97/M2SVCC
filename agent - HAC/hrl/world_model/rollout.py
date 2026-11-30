@@ -11,7 +11,7 @@ residual, cyclists (on bike lanes or in a car lane) the repo's cyclist model (M2
 as in environment/single_intersection.py) plus their own learned residual, with the
 cyclists' own acceleration, braking and speed limits.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 import torch.nn as nn
@@ -29,10 +29,10 @@ class LaneState:
     length: torch.Tensor   # [B, N]
     vtype: torch.Tensor    # [B, N] long
     valid: torch.Tensor    # [B, N] bool
-    wait: torch.Tensor     # [B, N] waiting time (SUMO definition: time with v < 0.1)
+    delay: torch.Tensor    # [B, N] delay as cfg.upper_delay: SUMO time loss, or waiting time
 
     def clone(self):
-        return LaneState(self.x.clone(), self.v.clone(), self.length, self.vtype, self.valid, self.wait.clone())
+        return LaneState(self.x.clone(), self.v.clone(), self.length, self.vtype, self.valid, self.delay.clone())
 
 
 class ResidualNet(nn.Module):
@@ -175,8 +175,18 @@ class LaneWorldModel(nn.Module):
         z = torch.where(st.valid, x_new + cum_l, torch.full_like(x_new, -BIG))
         x_new = torch.where(st.valid, torch.cummin(z, 1).values - cum_l, st.x)
         v_new = torch.where(st.valid, v_new, st.v)
-        wait = torch.where(v_new < 0.1, st.wait + dt, torch.zeros_like(st.wait))
-        return LaneState(x_new, v_new, st.length, st.vtype, st.valid, wait)
+        if c.upper_delay == "time_loss":    # SUMO: dt (1 - v / v_ideal) each step, never reset
+            v_ideal = torch.where(bike, torch.full_like(v_new, c.bike_v_max), torch.full_like(v_new, c.v_max))
+            delay = st.delay + dt * torch.clamp(1.0 - v_new / v_ideal, min=0.0)
+        else:                               # SUMO waiting time: below 0.1 m/s, reset on moving
+            delay = torch.where(v_new < 0.1, st.delay + dt, torch.zeros_like(st.delay))
+        return LaneState(x_new, v_new, st.length, st.vtype, st.valid, delay)
+
+    def red_distance(self, st, xs, vs, codes, T):
+        """Meters each road user moves in red_regime over the first T steps of a rollout of st
+        (xs, vs from rollout) -> [B, N]. The cap of lower/reward.py red_distance_credit."""
+        red = torch.stack([self.red_regime(replace(st, x=xs[t], v=vs[t]), codes[t]) for t in range(T)])
+        return ((xs[1:T + 1] - xs[:T]) * red.float()).sum(0)
 
     def rollout(self, st, codes, yield_active, yield_x, green_start, t0=0.0,
                 use_glosa=True, use_residual=True, forced=None):

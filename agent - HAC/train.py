@@ -31,7 +31,8 @@ LOG_FIELDS = ["episode", "seed", "ped_gamma", "bike_gamma", "sim_steps", "wall_s
               "upper_alpha", "wm_loss", "lower_buffer", "upper_buffer", "leader_junction_foes", "leader_bad_gaps",
               "nonfinite_transitions", "veh_trips_completed", "bike_trips_completed", "demand_cell", "demand_veh_peak",
               "demand_ped_gamma", "demand_bike_gamma", "demand_veh_pattern", "demand_ped_pattern", "demand_bike_pattern",
-              "demand_veh_busiest", "demand_veh_total", "demand_veh_capped"]  ## columns of train_log.csv  (one row per episode)
+              "demand_veh_busiest", "demand_veh_total", "demand_veh_capped", "red_credit_sum", "red_uncredited_sum",
+              "shaping_sum"]  ## columns of train_log.csv  (one row per episode)
 
 
 def main():

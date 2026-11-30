@@ -11,6 +11,7 @@ stratified level cell for --n-demands 27, seeds 30000 + i), to test generalisati
 
     python evaluate.py --run-name phase1
     python evaluate.py --run-name phase1 --demand sampled
+    python evaluate.py --run-name phase1 --set upper_lookahead=True    # -> runs/phase1/eval_lookahead/
 """
 import csv
 import os
@@ -29,6 +30,8 @@ def main():
     p.add_argument("--demand", choices=["repo", "sampled"], default="repo",
                    help="repo: the repo's generator at --ped x --bike x --seeds; sampled: the varied suite")
     p.add_argument("--n-demands", type=int, default=27, help="size of the sampled suite")
+    p.add_argument("--out", help="results folder under runs/<run>/ (default: eval, or eval_lookahead with "
+                                 "--set upper_lookahead=True, so the two evaluations do not overwrite each other)")
     args = p.parse_args()
     cfg, run_dir = setup(args)
     seen = [s for s in args.seeds if s < EVAL_SEEDS[0]]
@@ -38,7 +41,7 @@ def main():
     plan, lower, upper, wm = build_agents(cfg)
     ck = args.checkpoint or os.path.join(run_dir, "checkpoints", "latest.pt")
     load_checkpoint(ck, lower, upper, wm, scenario=plan.scenario.name)
-    out_dir = os.path.join(run_dir, "eval")
+    out_dir = os.path.join(run_dir, args.out or ("eval_lookahead" if cfg.upper_lookahead else "eval"))
     rows = []
     if args.demand == "sampled":
         for i in range(args.n_demands):

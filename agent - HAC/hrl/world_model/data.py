@@ -23,13 +23,13 @@ class ModelBuffer:
         if len(self.episodes) > self.max_episodes:
             self.episodes.pop(0)
 
-    def add_frame(self, ids, lane, x, v, length, vtype, code, wait):
+    def add_frame(self, ids, lane, x, v, length, vtype, code, delay):
         self.episodes[-1].append({
             "ids": list(ids), "index": {vid: i for i, vid in enumerate(ids)},
             "lane": np.asarray(lane, dtype=np.int64), "x": np.asarray(x, dtype=np.float32),
             "v": np.asarray(v, dtype=np.float32), "L": np.asarray(length, dtype=np.float32),
             "type": np.asarray(vtype, dtype=np.int64), "code": np.asarray(code, dtype=np.int64),
-            "wait": np.asarray(wait, dtype=np.float32),
+            "delay": np.asarray(delay, dtype=np.float32),
         })
 
     def n_frames(self):
@@ -76,17 +76,18 @@ class ModelBuffer:
         L = np.zeros((B, N), np.float32)
         vt = np.full((B, N), TYPE_HDV, np.int64)
         valid = np.zeros((B, N), bool)
-        wait = np.zeros((B, N), np.float32)
+        delay = np.zeros((B, N), np.float32)
         codes = np.full((K, B, N), GREEN, np.int64)
         tx = np.zeros((K, B, N), np.float32)
         tv = np.zeros((K, B, N), np.float32)
         tm = np.zeros((K, B, N), bool)
         for b, (frames, t, ids) in enumerate(rows):
             f0 = frames[t]
+            d0 = f0["delay"] if "delay" in f0 else f0["wait"]     # b_model.pt from before time loss
             for n, vid in enumerate(ids):
                 i = f0["index"][vid]
                 x0[b, n], v0[b, n], L[b, n] = f0["x"][i], f0["v"][i], f0["L"][i]
-                vt[b, n], valid[b, n], wait[b, n] = f0["type"][i], True, f0["wait"][i]
+                vt[b, n], valid[b, n], delay[b, n] = f0["type"][i], True, d0[i]
                 for k in range(K):
                     fk = frames[t + k]          # signal applied during step k
                     fn = frames[t + k + 1]      # resulting state
@@ -96,5 +97,5 @@ class ModelBuffer:
                         j = fn["index"][vid]
                         tx[k, b, n], tv[k, b, n], tm[k, b, n] = fn["x"][j], fn["v"][j], True
         tt = torch.from_numpy
-        st = LaneState(tt(x0), tt(v0), tt(L), tt(vt), tt(valid), tt(wait))
+        st = LaneState(tt(x0), tt(v0), tt(L), tt(vt), tt(valid), tt(delay))
         return st, tt(codes), tt(tx), tt(tv), tt(tm)

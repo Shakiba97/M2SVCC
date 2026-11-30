@@ -41,17 +41,19 @@ $PY tests/test_cbf.py                  # barrier checks, no SUMO
 $PY tests/test_world_model.py          # rollout checks, no SUMO
 $PY tests/test_bike_setup.py           # signal timelines of every set-up, cyclist model, state sizes
 $PY tests/test_demand.py               # sampled training demand and its route file, no SUMO
+$PY tests/test_reward.py               # red-meter credit and its cap; time loss and lane delay sums, no SUMO
 
 $PY stage0_world_model.py --run-name phase1 --episodes 6   # Stage 0: B_model + residuals
 $PY train.py --run-name phase1                             # Phase A/B training
 $PY evaluate.py --run-name phase1     # the repo's demand grid, evaluation seeds 30000-30009
 $PY evaluate.py --run-name phase1 --demand sampled   # a fixed suite of 27 varied demands
+$PY evaluate.py --run-name phase1 --set upper_lookahead=True   # same agent with the lookahead, -> eval_lookahead/
 ```
 
 Any `HACConfig` field ([hac_config.py](hac_config.py)) can be overridden with
 `--set name=value` (repeatable) or `--config file.json`. Outputs go to `runs/<run-name>/`:
-`config.json`, `train_log.csv`, `checkpoints/`, `results/` and `eval/` (repo-format results
-files), `world_model.pt`, `b_model.pt`, `world_model_validation.json`, and `sim/` (each run's SUMO route file and tripinfo/queue outputs; HAC does not touch
+`config.json`, `train_log.csv`, `checkpoints/`, `results/` and `eval/` or `eval_lookahead/` (repo-format results
+files; `evaluate.py --out` names another folder), `world_model.pt`, `b_model.pt`, `world_model_validation.json`, and `sim/` (each run's SUMO route file and tripinfo/queue outputs; HAC does not touch
 `environment/network_model/single_intersection.rou.xml`, which `main.py` uses).
 
 Smoke-tested on short (120–180 s) simulations; a full 900 s episode takes several minutes
@@ -157,7 +159,7 @@ agent - HAC/
 ├── pretrain_upper_from_mpc.py MPC warm start 2/3: behaviour cloning + critic pre-training
 ├── common_cli.py              command-line options shared by the scripts
 ├── tests/                     test_cbf.py, test_world_model.py, test_upper_warm_start.py,
-│                              test_bike_setup.py (no SUMO)
+│                              test_bike_setup.py, test_demand.py, test_reward.py (no SUMO)
 └── hrl/
     ├── upper/                 UPPER LEVEL - signal controller
     │   ├── signal_plan.py     phase plan, A/B/C lookups (Eq. 5e-5f), clearance schedules, G_p (Eq. 6)
@@ -170,7 +172,7 @@ agent - HAC/
     │   └── mpc_teacher.py     MPC-MINLP phase teacher for the warm start
     ├── lower/                 LOWER LEVEL - CAV controller
     │   ├── state.py           S_lower (Sec. 3.3)
-    │   ├── reward.py          energy models, r_lower, window-end target, potential shaping (Sec. 7.2-7.3)
+    │   ├── reward.py          energy models, r_lower, red-meter credit, window-end target, potential shaping (Sec. 7.2-7.3)
     │   └── sac.py             LowerSAC: continuous, shared by all CAVs (Sec. 3.4, 6.3)
     ├── safety/
     │   └── cbf.py             CBF-QP filter: h_red + activation rule, h_green, h_stop, bounds (Sec. 5.1-5.2)
@@ -236,17 +238,18 @@ These are implementation choices; each is a config flag or a single place in the
 5. **r_ped** is read as Σ_m N_m · D_m (pedestrians waiting for crossing m × their mean wait).
    In Sec. 3.2 `q_m^p` denotes the binary crossing permission; reading it that way would make
    r_upper penalise serving pedestrians.
-6. **r_upper integration.** `upper_reward_mode = "integrated"` (default) sums Σ q_j w_j Δt over
+6. **r_upper integration.** `upper_reward_mode = "integrated"` (default) sums Σ n_j d_j Δt over
    the option; `"end_of_window"` uses the window-end values × duration, the literal formula.
-7. **S_upper:** every road-user group enters as a count and a mean waiting time, the two
-   factors r_upper charges for it: q_j, w_j (and v_j) per car lane; N_m, D_m per crossing
-   served by some phase (all 6 for Exclusive, 4 for Concurrent); q_n, w_n per bike lane (8).
-   Cyclists riding in a car lane are counted in that lane's q_j, w_j, as SUMO reports them.
-   `t_cycle` is left out: phases are chosen acyclically, so no phase starts a cycle. The
-   lookahead predicts D_m at option end as 0 for a crossing the phase serves and D_m + option
-   length elsewhere, and the bike-lane numbers from the world model's bike-lane rows.
-   S_upper has 75 entries for Exclusive and 70 for Concurrent; checkpoints and recorded MPC
-   demonstrations from the pedestrian-only network do not load.
+7. **S_upper:** every road-user group enters as a count and a mean delay, the two factors
+   r_upper charges for it: per car lane n_j (road users before the line) and d_j (their mean
+   delay), plus q_j (halting) and v_j (mean speed); N_m, D_m per crossing served by some phase
+   (all 6 for Exclusive, 4 for Concurrent); q_n, n_n, d_n per bike lane (8). Cyclists riding in
+   a car lane are counted in that lane's numbers, as SUMO reports them. `t_cycle` is left out:
+   phases are chosen acyclically, so no phase starts a cycle. The lookahead predicts D_m at
+   option end as 0 for a crossing the phase serves and D_m + option length elsewhere, and the
+   lane numbers from the world model's rows (time loss as SUMO counts it, Departure 6).
+   S_upper has 95 entries for Exclusive and 90 for Concurrent; checkpoints and recorded MPC
+   demonstrations made before Departure 6 do not load.
 8. **CAV reference controller.** While GLOSA is active it handles the stop line, so its IDM
    term follows real leaders only (otherwise IDM's virtual stopped vehicle makes the reference
    brake to a stop, and GLOSA has no effect). A hard stop-line hold stays as a backstop.
@@ -282,12 +285,12 @@ These are implementation choices; each is a config flag or a single place in the
     errors separately.
 14. **Reward weights** default to equal shares, α = β = γ = 1/3. They sum to 1, like the
     preference-conditioned weights (drawn from a Dirichlet), and `upper_reward_scale` sets the
-    overall size of r_upper. The three terms are not normalised per group; they share a unit (halting road users ×
-    their mean wait, road-user-seconds of waiting per second), so equal weights charge every
-    waiting second the same, whether a vehicle, a pedestrian or a cyclist waits (a vehicle counts
-    once, whatever its occupancy). For pedestrians N_m · D_m is their total waiting time; for car
-    and bike lanes w is the mean over every road user before the line, moving ones included
-    (wait 0), so q · w is below the total by the share still moving. The repo's MPC default
+    overall size of r_upper. The three terms are not normalised per group; they share a unit (road users ×
+    their mean delay, road-user-seconds of delay per second), so equal weights charge every lost
+    second the same, whether a vehicle, a pedestrian or a cyclist loses it (a vehicle counts
+    once, whatever its occupancy). N_m · D_m and n_j · d_j are totals: the count and the mean
+    are over the same road users (everyone before the line, for car and bike lanes; a stopped
+    road user loses one second per second under either delay). The repo's MPC default
     `weight(Vehicles/Pedestrians/Bikes)` is (0.5, 0.1, 0.3), and its equal-weight runs in
     `Results/Bike-Pedestrian/` use (0.33, 0.33, 0.33). The MPC's GAMS objective scales its
     terms differently, so the same weights do not mean the same trade-off in both. With
@@ -313,11 +316,75 @@ These are implementation choices; each is a config flag or a single place in the
    `a_raw = tanh(·) · a_max` the policy cannot ask for braking harder than −3 m/s², while the
    CBF brakes to −b_max = −4.5. Every correction below −3 (e.g. a yellow onset 16.5–24 m from the
    line at 12 m/s, or a hard-braking leader) was then charged to the policy through w_s and to
-   the upper level through λ_cbf Σ corr², although no action could have avoided it. The default
+   the upper level through λ_cbf Σ corr² (when λ_cbf > 0, Departure 4), although no action could
+   have avoided it. The default
    `lower_action_range = "asymmetric"` scales the tanh output by b_max below 0 and by a_max
    above it, so a zero output is still zero acceleration. `"symmetric"` restores Sec. 3.4.
    The range is stored with the lower weights, so older checkpoints keep the range they were
    trained with.
+3. **Meters driven without right-of-way are paid at the window end, up to the reference's
+   (Sec. 7.2).** The methodology's m_t pays only meters driven with right-of-way. Every CAV
+   drives the same distance in the zone, so a meter not driven under red is driven, and paid,
+   after green: m_t alone pays a CAV to stop short under red, and only the quadratic window-end
+   target bounds it (best lag about 10 × the discount until green, 3–9 m). With
+   `red_distance_credit` (default on), the meters a CAV drives without right-of-way during an
+   option are paid at the option's end, up to the meters the reference controller (IDM + GLOSA
+   in the world-model rollout, `LaneWorldModel.red_distance`) drives without right-of-way in the
+   same option. Holding back then pays the same meters later, and less after discounting;
+   rushing past the reference loses them for good. The best place under red is the reference's,
+   and GLOSA's approach is a slow one. The cap counts only the red part of an option whose light
+   turns green partway, and the credit is one lump at the option's end, so driving the meters
+   early in the option and waiting gains nothing. Meters driven with right-of-way are paid each
+   step as before, without a cap. A CAV that enters the zone during an option has no target and
+   no cap until the next one; its meters under red stay unpaid. `train_log.csv` records
+   `red_credit_sum` and `red_uncredited_sum` (meters past the cap); both are counted with the
+   flag off too, which reproduces Sec. 7.2.
+4. **No CBF term in r_upper (Sec. 7.1): `lambda_cbf = 0`.** The term −λ_cbf Σ (a_raw − a*)² was
+   meant to charge the upper level for the braking its phase switches force on the CAVs. But the
+   lower policy sees the new signal in the same step and pays w_s for every correction, so a
+   trained lower brakes on its own and Σ corr² goes to 0 whatever the upper level chose. What
+   remains mostly measures the lower policy's errors and exploration noise, which the upper
+   level cannot control, and it adds noise to r_upper. The cost of a switch is already in the
+   delay terms: during the clearance nobody is served, and the integrated Σ n_j d_j Δt charges
+   for it. Safety does not depend on the term; the CBF filter enforces it either way. The MPC's
+   signal-level objective has no such term either (its safety is in constraints), so without it
+   both controllers' signal levels trade off delay only. `--set lambda_cbf=0.01` restores
+   Sec. 7.1. `corr2` is still accumulated per option.
+5. **A cost per phase change in r_upper, like the MPC's `f_transit`.** The MPC's signal level
+   charges `Wv · 5 · f_transit`, f_transit being the number of phase changes in its horizon, on
+   top of the waiting (its throughput term). r_upper adds `switch_cost` (default 500, TUNE) inside
+   the scale bracket for an option that changes phase (`n_clear > 0`), and the lookahead adds it
+   too:
+   `r_upper = −scale · [α r_veh + β r_ped + γ r_bike + switch_cost · 1(change)]`. The two units
+   differ: the GAMS counts vehicle-steps not yet served, r_upper integrated waiting. The default
+   is about 5 vehicles held one more 5 s option after waiting 20 s each,
+   5 × (5 · 20 + 5²/2) ≈ 560, matching the GAMS's 5 vehicle-steps per change. Unlike the GAMS,
+   the cost sits outside the shares α, β, γ: it charges the switch itself, not one group's
+   waiting, and stays when preference-conditioned weights draw a small α. The clearance already
+   costs waiting, so this is an extra damper on switching, as `f_transit` is in the MPC
+   (whose comment says it was added to stabilise the solve). The switch part of
+   `r_upper_sum` is `upper_reward_scale · switch_cost · phase_changes`. `switch_cost = 0`
+   restores Sec. 7.1.
+6. **Delay is time loss, over every road user before the line (Sec. 7.1).** Sec. 7.1 charges
+   q_j w_j: halting road users × their waiting time. SUMO's waiting time counts only seconds
+   below 0.1 m/s and goes back to 0 whenever the road user moves, so it misses (a) delay
+   without stopping: a CAV 100 m out at 13 m/s under 15 s of red creeps in at about 6.5 m/s,
+   loses 7.5 s and waits 0 s, so CAV approaches looked free to hold on red, the more so the
+   better the lower level learned to creep (`tests/test_reward.py`); (b) braking and speeding
+   up around a stop; (c) a queue's waits, which reset each time it moves up. Also, w_j was the
+   mean over every road user before the line while q_j counted only the halting ones, so
+   q_j w_j was below the total wait by the share still moving. With `upper_delay = "time_loss"`
+   (default) each vehicle and cyclist's delay is SUMO's time loss (`getTimeLoss`:
+   Σ Δt (1 − v / v_ideal), the same number as the tripinfo `timeLoss` behind `veh_time_loss`
+   and `bike_time_loss`), and each lane's cost is n_j d_j, the total over all its road users
+   before the line. S_upper gets n_j per car lane and n_n per bike lane, so the critic can tell
+   a platoon approaching on red from an empty lane (both had q = 0, w = 0, v = v_max). The
+   world model accumulates time loss the same way, with v_ideal = `v_max` or `bike_v_max`.
+   Time loss also counts slowdowns the signal does not cause (car following, Krauss
+   `sigma = 1` dawdling, the start from rest at insertion); they happen under any phase and add
+   noise rather than bias. Pedestrians keep their waiting time: they stand still while they
+   wait. `upper_delay = "waiting"` uses SUMO's waiting time in the same sums (still over every
+   road user before the line, so the count fix stays).
 
 ## Known limitations
 
@@ -357,7 +424,7 @@ These are implementation choices; each is a config flag or a single place in the
 - **Pedestrian yield in the rollout** is approximate: a virtual stop at the first internal
   segment of a permitted turn while the conflicting crossing is green and had waiting
   pedestrians at the decision.
-- **Weights and scales marked TUNE** in `hac_config.py` (w_e, λ_safe, w_g, λ_cbf, the upper
+- **Weights and scales marked TUNE** in `hac_config.py` (w_e, λ_safe, w_g, `switch_cost`, the upper
   reward scale, γ_c) need the sweeps described in Sec. 7.2.
 - **Throughput.** Every vehicle is queried through individual TraCI calls; TraCI
   subscriptions would speed training up if wall time becomes a constraint.
@@ -385,7 +452,11 @@ the route generator's `random_seed` (vehicle arrivals), as the repo's `main.py -
 | evaluation (`evaluate.py`) | 30000–30009, whatever base_seed is |
 
 So the agent is never evaluated on traffic it was trained on, and every run is evaluated on
-the same traffic. Run the MPC and actuated baselines with the evaluation seeds
+the same traffic. The agents' own random numbers (network weights, SAC sampling, the random
+phases and warm-up actions) come from `agent_seed` (default 0), which every script applies at
+start-up (`common_cli.seed_agents`): the same `agent_seed` and settings repeat a run, and
+another `agent_seed` gives another training run on the same traffic. Small differences can
+remain from torch's multi-threaded arithmetic. Run the MPC and actuated baselines with the evaluation seeds
 (`main.py --seed 30000` … `30009`). The seeds of the files now in `Results/Bike-Pedestrian/`
 (600 … 4000) are not among them. Each run writes its own route file under `runs/<run>/sim/`,
 generated the same way `main.py` generates `environment/network_model/single_intersection.rou.xml`.

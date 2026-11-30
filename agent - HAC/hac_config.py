@@ -29,6 +29,11 @@ class HACConfig:
     # random_seed, so every episode has its own vehicles, pedestrians and cyclists. Evaluation uses
     # 30000-30009 whatever base_seed is.
     base_seed: int = 0
+    # Seeds the agents' own random numbers at the start of every script (common_cli.setup):
+    # Python's random, NumPy's global generator and torch (network weights, SAC sampling, random
+    # phases and warm-up actions). The traffic has its own seeds (base_seed). Same agent_seed and
+    # settings: the same run; another agent_seed: another training run on the same traffic.
+    agent_seed: int = 0
     # Pedestrian and cyclist Poisson rates cycled over the training episodes (repo labels: pedestrians
     # 0.01 Low, 0.04 Med, 0.07 High; cyclists 0.01 Low, 0.02 Med, 0.03 High). Every pedestrian level
     # is played at each cyclist level in turn. The signal set-up (ped_phasing, ped_subsetting and
@@ -152,18 +157,31 @@ class HACConfig:
     lookahead_epsilon: float = 0.1
 
     # ------------------------------------------------------- rewards (Sec. 7)
-    # Upper: r_upper = -scale * [alpha r_veh + beta r_ped + gamma r_bike] - lambda_cbf * sum corr^2
+    # Upper: r_upper = -scale * [alpha r_veh + beta r_ped + gamma r_bike + switch_cost * changed]
+    #                  - lambda_cbf * sum corr^2, with lambda_cbf = 0 by default (README Departures).
     # The weights are shares that sum to 1, as the preference-conditioned weights (drawn from a
     # Dirichlet) do; the overall size of r_upper is set by upper_reward_scale. r_veh, r_ped and
-    # r_bike share one unit (halting road users x their mean wait, road-user-seconds of waiting
-    # per second), so equal shares charge every waiting second the same whoever waits. The same
+    # r_bike share one unit (road users x their mean delay, road-user-seconds of delay per
+    # second), so equal shares charge every lost second the same whoever loses it. The same
     # weights go into the MPC teacher's paras.
     alpha: float = 1 / 3
     beta: float = 1 / 3
     gamma_bike: float = 1 / 3
     upper_reward_scale: float = 1e-3         # TUNE
     upper_reward_mode: str = "integrated"    # "integrated" over the option, or "end_of_window"
-    lambda_cbf: float = 0.01                 # TUNE
+    # Delay of each vehicle and cyclist before the line in r_upper and S_upper: "time_loss"
+    # (SUMO getTimeLoss: counts slowing down, never resets) or "waiting" (getWaitingTime: time
+    # below 0.1 m/s, reset when the road user moves; Sec. 7.1). Pedestrians always use waiting
+    # time (README Departures). Each lane's cost is the sum over all its road users before the line.
+    upper_delay: str = "time_loss"
+    # CBF term of r_upper. 0 drops it: corr^2 measures the lower policy's own errors more than the
+    # braking a phase switch demands (README Departures). 0.01 = Sec. 7.1 as written.
+    lambda_cbf: float = 0.0
+    # Cost of one phase change, like f_transit in the MPC's GAMS objective (README Departures), in
+    # the unit of the integrated delay sums: about 5 vehicles held one more 5 s option after
+    # 20 s of delay each (5 x (5 x 20 + 5^2 / 2) = 560). Outside the shares alpha, beta, gamma.
+    # 0 = Sec. 7.1 as written.
+    switch_cost: float = 500.0               # TUNE
     preference_conditioned: bool = False     # append (alpha, beta, gamma) to S_upper and sample them per episode
     # Lower (Guo et al. 2021 units: metres)
     w_f: float = 4.5                         # ICE fuel weight (Guo et al.)
@@ -171,7 +189,14 @@ class HACConfig:
     w_s: float = 1.0                         # intervention weight (Guo et al.)
     lambda_safe: float = 0.1                 # TUNE
     w_g: float = 0.05                        # window-end target weight, TUNE
-    potential_shaping: bool = False          # Sec. 7.3 optional dense guide
+    # Sec. 7.3 optional dense guide: each lower transition gets gamma_lo * Phi(s') - Phi(s), with
+    # Phi = -w_g max(0, ds_ref - v tau_win)^2 (lower/reward.py goal_potential) and Phi = 0 when the
+    # CAV's run ends. Potential-based, so the best policy is unchanged; False = no shaping.
+    potential_shaping: bool = True
+    # Pay meters driven without right-of-way at the window end, up to the reference controller's
+    # own (hrl/lower/reward.py red_distance_credit). False = Sec. 7.2 as written: such meters earn
+    # nothing, which pays a CAV to stop short of the reference under red (README Departures).
+    red_distance_credit: bool = True
 
     # ---------------------------------------------------------- SAC (Sec. 6.3)
     gamma_lo: float = 0.975                  # per 0.5 s step

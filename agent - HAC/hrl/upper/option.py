@@ -25,6 +25,10 @@ class Option:
     bike_int: float = 0.0
     corr2: float = 0.0
     targets: dict = field(default_factory=dict)
+    # Window-end credit for meters driven without right-of-way (lower/reward.py
+    # red_distance_credit): the reference's meters (cap) and the CAV's own, per CAV.
+    red_caps: dict = field(default_factory=dict)
+    red_dist: dict = field(default_factory=dict)
     # How the phase was chosen ("policy", "random", "forced", or a teacher's "mpc" / "noise" /
     # "fallback") and the teacher's own choice (-1 if none); recorded with the upper transition.
     source: str = "policy"

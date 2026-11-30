@@ -23,7 +23,7 @@ Each SUMO step (HACController.step):
 """
 import numpy as np
 
-from .lower.reward import goal_potential, lower_step_reward, window_goal_reward
+from .lower.reward import goal_potential, lower_step_reward, red_distance_credit, window_goal_reward
 from .lower.state import lower_obs
 from .safety.cbf import CBFParams, can_stop, cbf_filter
 from .upper.decision import UpperDecisionMixin
@@ -65,12 +65,26 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             "sumo_overrides", "min_gap", "r_lower_sum", "r_upper_sum", "upper_decisions", "phase_changes",
             "goal_shortfall_sum", "goal_count", "masked_decisions", "gap_below_d0_new_leader",
             "gap_below_d0_same_leader", "sumo_overrides_stopline", "sumo_overrides_junction",
-            "sumo_overrides_other", "nonfinite_transitions")}
+            "sumo_overrides_other", "nonfinite_transitions", "red_credit_sum", "red_uncredited_sum",
+            "shaping_sum")}
         self.stats["min_gap"] = np.inf
         self.losses = {}
         self.violation_log = []
         self._prev_state_string = None
         self._prev_leader = {}
+
+    def _red_credit(self, vid):
+        """Window-end credit (lower/reward.py red_distance_credit) of vid in the current option,
+        paid once: at the option's end, or at the CAV's last transition if that comes first.
+        Counted in the stats either way; added to the reward only with cfg.red_distance_credit."""
+        opt = self.option
+        if opt is None or vid not in opt.red_caps:
+            return 0.0
+        cap, dist = opt.red_caps.pop(vid), opt.red_dist.pop(vid, 0.0)
+        credit = float(red_distance_credit(np.array([dist]), np.array([cap]))[0])
+        self.stats["red_credit_sum"] += credit
+        self.stats["red_uncredited_sum"] += dist - credit
+        return credit if self.cfg.red_distance_credit else 0.0
 
     def _zone(self, obs):
         """Indices of RL-controlled CAVs: within control_range before the line, or crossed (< L_exit)."""
@@ -82,8 +96,8 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         self._network_state = network_state
         obs = env.observe()
         ped_counts, ped_delays = env.pedestrian_stats(network_state)
-        q, w, vlane = env.lane_stats(obs)
-        bq, bw = env.bike_stats(obs)
+        q, n_lane, d_lane, vlane = env.lane_stats(obs)
+        bq, bn, bd = env.bike_stats(obs)
         zone = self._zone(obs)
         zone_ids = [obs["ids"][i] for i in zone]
         has, gap, vl, al = env.leaders(obs, zone_ids)
@@ -137,6 +151,10 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                                      gap_next=np.array([g_next]), v_next=np.array([v_next]),
                                      has_lead_next=np.array([hl]))
             rewards[vid] = float(r[0])
+            if not p["gated"] and vid in self.option.red_caps:     # meters without right-of-way
+                self.option.red_dist[vid] = self.option.red_dist.get(vid, 0.0) + (odo - p["odo"])
+            if terminal[vid]:
+                rewards[vid] += self._red_credit(vid)
             p["end"] = (odo, v_next, hl, g_next)
 
         # (2) option boundary: window-end targets, upper transition, new decision
@@ -148,10 +166,10 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                         rg, short = window_goal_reward(cfg, s_ref=np.array([s_ref]), s_ego=np.array([odo]),
                                                        gap=np.array([g_end]), v_ego=np.array([v_end]),
                                                        has_lead=np.array([hl]))
-                        rewards[vid] += float(rg[0])
+                        rewards[vid] += float(rg[0]) + self._red_credit(vid)
                         self.stats["goal_shortfall_sum"] += float(short[0])
                         self.stats["goal_count"] += 1
-            s_up = self._upper_state(self.tracker, q, w, vlane, ped_counts, ped_delays, bq, bw)
+            s_up = self._upper_state(self.tracker, q, n_lane, d_lane, vlane, ped_counts, ped_delays, bq, bn, bd)
             mask = self.tracker.mask()
             self._finish_option(s_up, mask, done=False)
             k = self._select_phase(s_up, mask, obs, ped_counts, ped_delays)
@@ -160,7 +178,8 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                 self.stats["phase_changes"] += 1
             self.option = Option(k=k, schedule=sched, n_clear=n_clear, s_upper=s_up, mask=mask,
                                  teacher_k=self._choice[0], source=self._choice[1])
-            self.option.targets = self.compute_targets(obs, ped_counts, ped_delays, k, sched, n_clear, zone)
+            self.option.targets, self.option.red_caps = self.compute_targets(obs, ped_counts, ped_delays, k, sched,
+                                                                             n_clear, zone)
         opt = self.option
 
         # Apply this step's signal before anything reacts to it, and use the state in force
@@ -214,7 +233,9 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                 done = terminal[vid] or vid not in zone_ids
                 if cfg.potential_shaping:
                     phi2 = 0.0 if done else phi[zone_ids.index(vid)]
-                    r += cfg.gamma_lo * phi2 - p["phi"]
+                    shaping = cfg.gamma_lo * phi2 - p["phi"]
+                    r += shaping
+                    self.stats["shaping_sum"] += shaping
                 s2 = p["vec"] if done else vec[zone_ids.index(vid)]
                 if not (np.isfinite(r) and np.isfinite(p["vec"]).all() and np.isfinite(s2).all()):
                     self.stats["nonfinite_transitions"] += 1
@@ -261,8 +282,8 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         opt.ptr += 1
 
         # (7) upper cost accumulated over the option
-        veh, ped, bike = upper_cost_terms(q, w, [ped_counts[c] for c in self.plan.crossing_ids],
-                                          [ped_delays[c] for c in self.plan.crossing_ids], bq, bw)
+        veh, ped, bike = upper_cost_terms(n_lane, d_lane, [ped_counts[c] for c in self.plan.crossing_ids],
+                                          [ped_delays[c] for c in self.plan.crossing_ids], bn, bd)
         self._last_cost = (veh, ped, bike)
         opt.veh_int += veh * dt
         opt.ped_int += ped * dt
@@ -271,7 +292,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         # (8) B_model frame
         if self.model_buffer is not None:
             self.model_buffer.add_frame(obs["ids"], obs["lane"], obs["x"], obs["v"], obs["L"], env.frame_types(obs),
-                                        obs["code"], obs["wait"])
+                                        obs["code"], obs["delay"])
 
         # (9) updates (Phase B, interleaved)
         self.step_count += 1

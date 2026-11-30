@@ -39,20 +39,20 @@ class WorldModelPlanner:
             rows.append(order)
         B, N = len(rows), max(1, max(len(r) for r in rows))
         x = np.full((B, N), -BIG, np.float32)
-        v, L, wait = np.zeros((B, N), np.float32), np.zeros((B, N), np.float32), np.zeros((B, N), np.float32)
+        v, L, delay = np.zeros((B, N), np.float32), np.zeros((B, N), np.float32), np.zeros((B, N), np.float32)
         vt = np.full((B, N), TYPE_HDV, np.int64)
         valid = np.zeros((B, N), bool)
         links = np.full((B, N), -1, np.int64)
         where = {}
         for b, order in enumerate(rows):
             for n, i in enumerate(order):
-                x[b, n], v[b, n], L[b, n], wait[b, n] = obs["x"][i], obs["v"][i], obs["L"][i], obs["wait"][i]
+                x[b, n], v[b, n], L[b, n], delay[b, n] = obs["x"][i], obs["v"][i], obs["L"][i], obs["delay"][i]
                 vt[b, n] = TYPE_CAV if obs["is_cav"][i] else (TYPE_BIKE if obs["is_bike"][i] else TYPE_HDV)
                 valid[b, n] = True
                 links[b, n] = obs["link"][i] if obs["x"][i] < 0 else -1
                 where[obs["ids"][i]] = (b, n)
         t = torch.from_numpy
-        return LaneState(t(x), t(v), t(L), t(vt), t(valid), t(wait)), links, where
+        return LaneState(t(x), t(v), t(L), t(vt), t(valid), t(delay)), links, where
 
     def _codes(self, timeline, links):
         """Signal code of every road user at every step of a state-index timeline -> [T, B, N]."""
@@ -87,21 +87,22 @@ class WorldModelPlanner:
 
     @staticmethod
     def _row_stats(st):
-        """Per row: halting road users before the line, their mean waiting time, mean speed."""
+        """Per row, as SUMOEnv.lane_stats: halting road users before the line, all road users
+        before the line, their mean delay, their mean speed (nan for an empty row)."""
         before = st.valid & (st.x < 0)
-        n = before.sum(1).clamp(min=1).float()
+        n = before.sum(1).float()
         q = (before & (st.v < 0.1)).sum(1).float()
-        w = torch.where(before, st.wait, torch.zeros_like(st.wait)).sum(1) / n
-        v = torch.where(before.any(1), torch.where(before, st.v, torch.zeros_like(st.v)).sum(1) / n,
+        d = torch.where(before, st.delay, torch.zeros_like(st.delay)).sum(1) / n.clamp(min=1)
+        v = torch.where(before.any(1), torch.where(before, st.v, torch.zeros_like(st.v)).sum(1) / n.clamp(min=1),
                         torch.full((st.x.shape[0],), float("nan")))
-        return q, w, v
+        return q, n, d, v
 
     def _predicted_upper(self, st, tracker, ped_counts, ped_delays):
         J = len(self.plan.lane_ids)
-        q, w, v = self._row_stats(st)
+        q, n, d, v = self._row_stats(st)
         v = torch.nan_to_num(v[:J], nan=self.cfg.v_max)
-        return self._upper_state(tracker, q[:J].numpy(), w[:J].numpy(), v.numpy(), ped_counts, ped_delays,
-                                 q[J:].numpy(), w[J:].numpy())
+        return self._upper_state(tracker, q[:J].numpy(), n[:J].numpy(), d[:J].numpy(), v.numpy(), ped_counts,
+                                 ped_delays, q[J:].numpy(), n[J:].numpy(), d[J:].numpy())
 
     def _advance_prediction(self, tracker, ped_counts, ped_delays, k, schedule, n_clear):
         """Tracker, pedestrian counts N_m and mean waits D_m at the end of the option: a crossing
@@ -142,22 +143,26 @@ class WorldModelPlanner:
 
     @torch.no_grad()
     def compute_targets(self, obs, ped_counts, ped_delays, k1, sched1, n_clear1, zone):
-        """s_ref for every zone CAV before the stop line: its predicted position at option end."""
-        targets = {}
+        """For every zone CAV before the stop line: s_ref, its predicted position at option end,
+        and red_cap, the meters the reference drives in the option without right-of-way (in
+        red_regime: red, or yellow while it can still stop; lower/reward.py red_distance_credit)."""
+        targets, red_caps = {}, {}
         cav_before = [i for i in zone if obs["x"][i] < 0]
         if not cav_before:
-            return targets
+            return targets, red_caps
         st, links, where = self._lane_batch(obs)
         seq = self._plan_sequence(st, links, ped_counts, ped_delays, k1, sched1, n_clear1)
         timeline = [idx for _, sched, _ in seq for idx in sched]
         codes = self._codes(timeline, links)
         ya, yx = self._yield(timeline, links, codes.numpy(), ped_counts)
-        xs, _, _ = self.wm.rollout(st, codes, ya, yx, self._green_start(codes, st), use_glosa=True)
+        xs, vs, _ = self.wm.rollout(st, codes, ya, yx, self._green_start(codes, st), use_glosa=True)
         T1 = len(sched1)
+        red_moved = self.wm.red_distance(st, xs, vs, codes, T1)              # [B, N]
         for i in cav_before:
             b, n = where[obs["ids"][i]]
             targets[obs["ids"][i]] = float(obs["odo"][i] + (xs[T1, b, n] - st.x[b, n]))
-        return targets
+            red_caps[obs["ids"][i]] = float(red_moved[b, n])
+        return targets, red_caps
 
     @torch.no_grad()
     def _lookahead(self, obs, ped_counts, ped_delays, mask):
@@ -173,12 +178,13 @@ class WorldModelPlanner:
             s_next = self._predicted_upper(end, tr, peds, delays)
             d = len(sched) * self.cfg.dt
             J = len(self.plan.lane_ids)
-            q, w, _ = self._row_stats(end)
-            veh = float((q[:J] * w[:J]).sum()) * d
-            bike = float((q[J:] * w[J:]).sum()) * d
+            _, n, dl, _ = self._row_stats(end)
+            veh = float((n[:J] * dl[:J]).sum()) * d
+            bike = float((n[J:] * dl[J:]).sum()) * d
             ped = sum(peds[c] * delays[c] for c in peds) * d
             a, b, g = self.weights
-            r = -self.cfg.upper_reward_scale * (a * veh + b * ped + g * bike)
+            switch = self.cfg.switch_cost * (n_clear > 0)
+            r = -self.cfg.upper_reward_scale * (a * veh + b * ped + g * bike + switch)
             score = r + self.cfg.gamma_up ** (d / self.cfg.window) * float(self.upper.value(s_next, tr.mask())[0])
             if score > best_score:
                 best, best_score = int(k), score

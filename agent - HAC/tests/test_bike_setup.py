@@ -97,9 +97,9 @@ def test_bike_backbone():
 def test_state_sizes():
     cfg = HACConfig()
     exc, con = plan_for("Exclusive", ""), plan_for("Concurrent", "delayed_turn")
-    # phase one-hot + g_elapsed + 3 x 12 car lanes + 2 x served crossings + t_ped + 2 x 8 bike lanes
-    assert upper_dim(cfg, exc) == 9 + 1 + 36 + 12 + 1 + 16
-    assert upper_dim(cfg, con) == 8 + 1 + 36 + 8 + 1 + 16
+    # phase one-hot + g_elapsed + 4 x 12 car lanes + 2 x served crossings + t_ped + 3 x 8 bike lanes
+    assert upper_dim(cfg, exc) == 9 + 1 + 48 + 12 + 1 + 24
+    assert upper_dim(cfg, con) == 8 + 1 + 48 + 8 + 1 + 24
     assert lower_dim(exc.n_phases) == 20 and lower_dim(con.n_phases) == 19
     print("ok  test_state_sizes")
 

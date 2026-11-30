@@ -1,4 +1,5 @@
-"""Lower reward (Sec. 7.2) and the window-end position target (Sec. 7.3).
+"""Lower reward (Sec. 7.2), the window-end position target (Sec. 7.3) and the window-end
+credit for meters driven without right-of-way (red_distance_credit, README Departures).
 
 Energy models use the same coefficients as the repo's metrics
 (environment/single_intersection.py) and the GAMS faster-scale NLP.
@@ -19,7 +20,11 @@ def ev_power_kw(v, a):
 
 
 def lower_step_reward(cfg, *, is_ev, v, a, dist, gated, a_raw, a_star, gap_next, v_next, has_lead_next):
-    """Per-step lower reward without the window-end term (Sec. 7.2). Arrays over CAVs."""
+    """Per-step lower reward without the window-end terms (Sec. 7.2). Arrays over CAVs.
+
+    The distance term m_t pays only meters driven with right-of-way (gated); with
+    red_distance_credit on, the others are paid at the window end, up to the reference's.
+    """
     dt = cfg.dt
     energy = np.where(is_ev, cfg.w_e * ev_power_kw(v, a) * dt, cfg.w_f * ice_fuel_rate(v, a) * dt)
     distance = np.where(gated, dist, 0.0)
@@ -29,6 +34,22 @@ def lower_step_reward(cfg, *, is_ev, v, a, dist, gated, a_raw, a_star, gap_next,
     total = -energy + distance - intervention - headway
     parts = {"energy": energy, "distance": distance, "intervention": intervention, "headway": headway}
     return total, parts
+
+
+def red_distance_credit(red_dist, red_cap):
+    """Window-end pay for the meters a CAV drove without right-of-way during the option.
+
+    red_dist: meters it drove while not gated; red_cap: meters the reference controller drove
+    while not gated in the same option (world model, planner.compute_targets). Each meter up
+    to the cap is paid 1, as a gated meter is; meters past it are paid nothing.
+
+    With m_t alone a meter not driven under red is driven, and paid, after green, so holding
+    back pays and the window-end target only bounds it. With this credit holding back pays the
+    same meters later (less, after discounting) and rushing past the reference loses them, so
+    the best place to be under red is the reference's. One lump at the window end, so when the
+    meters are driven inside the option does not matter (no sprint-then-wait).
+    """
+    return np.minimum(red_dist, np.maximum(red_cap, 0.0))
 
 
 def window_goal_reward(cfg, *, s_ref, s_ego, gap, v_ego, has_lead):

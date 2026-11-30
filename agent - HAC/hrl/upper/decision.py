@@ -14,11 +14,11 @@ from .state import upper_obs
 
 
 class UpperDecisionMixin:
-    def _upper_state(self, tracker, q, w, v, ped_counts, ped_delays, bike_q, bike_w):
-        return upper_obs(self.cfg, self.plan, phase_k=tracker.k, g_elapsed=tracker.g_elapsed, q=q, w=w, v=v,
+    def _upper_state(self, tracker, q, n, d, v, ped_counts, ped_delays, bike_q, bike_n, bike_d):
+        return upper_obs(self.cfg, self.plan, phase_k=tracker.k, g_elapsed=tracker.g_elapsed, q=q, n=n, d=d, v=v,
                          ped_counts=ped_counts, ped_delays=ped_delays,
                          t_ped_elapsed=tracker.ped_elapsed if tracker.ped_active else 0.0,
-                         bike_q=bike_q, bike_w=bike_w, weights=self.weights)
+                         bike_q=bike_q, bike_n=bike_n, bike_d=bike_d, weights=self.weights)
 
     def _select_phase(self, s_up, mask, obs, ped_counts, ped_delays):
         """Phase k of the next option. Sets self._choice = (teacher_k, source) for the transition."""
@@ -51,7 +51,9 @@ class UpperDecisionMixin:
         else:
             veh, ped, bike = opt.veh_int, opt.ped_int, opt.bike_int
         a, b, g = self.weights
-        r = -self.cfg.upper_reward_scale * (a * veh + b * ped + g * bike) - self.cfg.lambda_cbf * opt.corr2
+        switch = self.cfg.switch_cost * (opt.n_clear > 0)                 # f_transit-like, per phase change
+        r = (-self.cfg.upper_reward_scale * (a * veh + b * ped + g * bike + switch)
+             - self.cfg.lambda_cbf * opt.corr2)
         self.stats["r_upper_sum"] += r
         self.stats["upper_decisions"] += 1
         if self.demo_rows is not None:

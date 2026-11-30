@@ -152,7 +152,7 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
                 if model_buffer is not None:
                     obs = env.observe()
                     model_buffer.add_frame(obs["ids"], obs["lane"], obs["x"], obs["v"], obs["L"],
-                                           env.frame_types(obs), obs["code"], obs["wait"])
+                                           env.frame_types(obs), obs["code"], obs["delay"])
             env.calculate_extra_metrics()
             env.simulation_step()
             step += 1
