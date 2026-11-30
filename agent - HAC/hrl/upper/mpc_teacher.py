@@ -107,3 +107,4 @@ class MpcPhaseTeacher:
     def close(self):
         with contextlib.redirect_stdout(io.StringIO()):
             self.mpc.clear_redundant_gams_files()
+        self.mpc.close()    # the agent's own GAMS working folder

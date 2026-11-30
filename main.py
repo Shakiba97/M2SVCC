@@ -56,6 +56,7 @@ def main(network_type, volume_type, control_type, seed=None):
     env_single_intersection.close_sumo_simulation()
     env_single_intersection.performance_results(phase_list_multi, duration_list_multi, network_type, volume_type, control_type, step)
     agent_unified_four_legs_three_lanes.clear_redundant_gams_files()
+    agent_unified_four_legs_three_lanes.close()    # delete this run's GAMS working folder
 
 
 if __name__ == "__main__":

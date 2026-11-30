@@ -4,6 +4,8 @@ import random
 import traci
 import collections
 import os
+import re
+import tempfile
 import xml.etree.ElementTree as ET
 import matplotlib.pyplot as plt
 import numpy as np
@@ -16,9 +18,20 @@ from .sumo_routes_generator import SumoRoutesGenerator
 
 
 class SingleIntersection:
+    # Labels of the demand rates in the results file name (as the HAC's hrl/runner.py).
+    PED_LABELS = {0.01: "LowPed", 0.04: "MedPed", 0.07: "HighPed"}
+    BIKE_LABELS = {0.01: "LowBike", 0.02: "MedBike", 0.03: "HighBike"}
+
     def __init__(self, paras, route_file=None):
-        # route_file=None writes the shared network_model/single_intersection.rou.xml (as before).
+        # route_file=None: this run writes its own route file (a temporary file, deleted by
+        # close_sumo_simulation) and start_sumo hands it to SUMO with --route-files, so runs in
+        # parallel no longer share network_model/single_intersection.rou.xml.
         self.paras = paras
+        self._own_route_file = route_file is None
+        if route_file is None:
+            fd, route_file = tempfile.mkstemp(prefix="m2svcc_routes_", suffix=".rou.xml")
+            os.close(fd)
+        self.route_file = route_file
         print("--------Building SUMO network...")
         network_reader = SumoNetworkReader(self.paras)
         self.network_graph = network_reader.read()
@@ -122,34 +135,16 @@ class SingleIntersection:
         if not os.path.exists(data_dir_next):
             os.mkdir(data_dir_next)
 
-        queue_file = (
-            data_dir_next
-            + "/queues_"
-            + control_type
-            + "_"
-            + volume_type
-            + "_pene_"
-            + str(int(penetration * 100))
-            + ".xml"
-        )
-        trip_file = (
-            data_dir_next
-            + "/tripinfo_"
-            + control_type
-            + "_"
-            + volume_type
-            + "_pene_"
-            + str(int(penetration * 100))
-            + ".xml"
-        )
-        SSM_file = (
-            data_dir_next
-            + "/SSMinfo_"
-            + control_type
-            + "_pene_"
-            + str(int(penetration * 100))
-            + ".xml"
-        )
+        # The output files carry this run's name (its results file's, plus the vehicle volume
+        # type), so runs in parallel do not overwrite each other's outputs; performance_results
+        # reads them back from self.queue_file, self.trip_file and self.ssm_file. Spaces and
+        # commas become "_": SUMO drops the spaces of a comma-separated name for some outputs
+        # ("(0.5, 0.1, 0.3)" -> "(0.5,0.1,0.3)") but not for others.
+        run_tag = re.sub(r"[ ,]+", "_", f"{self.results_stem(control_type)}_{volume_type}")
+        queue_file = data_dir_next + "/queues_" + run_tag + ".xml"
+        trip_file = data_dir_next + "/tripinfo_" + run_tag + ".xml"
+        SSM_file = data_dir_next + "/SSMinfo_" + run_tag + ".xml"
+        self.queue_file, self.trip_file, self.ssm_file = queue_file, trip_file, SSM_file
 
         ## Start SUMO.
         sumo_seed = str(self.paras.get("sumo_seed", 42))
@@ -158,6 +153,8 @@ class SingleIntersection:
                 sumoBinary,
                 "-c",
                 model_file_name,
+                "--route-files",          # this run's own routes, not the .sumocfg's shared file
+                self.route_file,
                 "--start",
                 "--seed",
                 sumo_seed,
@@ -199,6 +196,9 @@ class SingleIntersection:
             self.dur_list_fix_act.append(cur_step)
 
             pos_vehicles, speed_vehicles, wt_vehicles, veh_id, veh_len, minGap = [], [], [], [], [], []
+            # Per lane: {vehicle id: speed from the first pass below}, for the vehicles in range.
+            # speed_vehicles lists them front to back, so it cannot be indexed by cars_lane's j.
+            speed_by_id = []
             pos_vehicles2, speed_vehicles2, wt_vehicles2, veh_id2 = [], [], [], []
             arrival_times, arrival_times2 = [], []
             num_vehicles_max = 0
@@ -363,6 +363,7 @@ class SingleIntersection:
             for i in range(len(lane_id)):
                 pos_vehicles.append([])
                 speed_vehicles.append([])
+                speed_by_id.append({})
                 wt_vehicles.append([])
                 arrival_times.append([])
                 veh_id.append([])
@@ -404,6 +405,7 @@ class SingleIntersection:
                                     traci.vehicle.getWaitingTime(cars_lane[j])
                                 )
                                 veh_id[-1].append(cars_lane[j])
+                                speed_by_id[-1][cars_lane[j]] = speed_vehicles[-1][-1]
                                 if "bike" in cars_lane[j]:
                                     rates.append(1)
                                     lengths.append(1.6)
@@ -450,6 +452,7 @@ class SingleIntersection:
                                 speed_vehicles[-1].append(r_spd)
                                 wt_vehicles[-1].append(r_wt)
                                 veh_id[-1].append(current_ids_hdv_bike[0])
+                                speed_by_id[-1][current_ids_hdv_bike[0]] = r_spd
                                 current_num_hdv_bike -= 1
                                 num_vehicles_lane += 1
                                 no_cav_ahead = True
@@ -494,6 +497,7 @@ class SingleIntersection:
                                         veh_id[-1].append(current_ids_hdv_bike[k + 1])
                                     else:
                                         veh_id[-1].append(current_ids_hdv_bike[k])
+                                    speed_by_id[-1][veh_id[-1][-1]] = t_spd
                                     num_vehicles_lane += 1
                                 else:
                                     temp = (-t_pos - communication_range) / speed_limit
@@ -531,6 +535,7 @@ class SingleIntersection:
                         speed_vehicles[-1].append(r_spd)
                         wt_vehicles[-1].append(r_wt)
                         veh_id[-1].append(current_ids_hdv_bike[0])
+                        speed_by_id[-1][current_ids_hdv_bike[0]] = r_spd
                         current_num_hdv_bike -= 1
                         num_vehicles_lane += 1
                         no_cav_ahead = True
@@ -567,6 +572,7 @@ class SingleIntersection:
                                 veh_id[-1].append(current_ids_hdv_bike[k + 1])
                             else:
                                 veh_id[-1].append(current_ids_hdv_bike[k])
+                            speed_by_id[-1][veh_id[-1][-1]] = t_spd
                             num_vehicles_lane += 1
                         else:
                             temp = (-t_pos - communication_range) / speed_limit
@@ -680,11 +686,14 @@ class SingleIntersection:
                                     #                                   self.paras["max_acc"][
                                     #                                       type] * delta_T_faster +
                                     #                                   speed_vehicles2[-1][-1])
-                                    if speed_vehicles[i][j]>0:
+                                    # This vehicle's own speed from the first pass (looked up by id;
+                                    # speed_vehicles[i][j] was the last vehicle in the lane's).
+                                    own_spd = speed_by_id[i].get(cars_lane[j], 0.0)
+                                    if own_spd > 0:
                                         self.next_spd[cars_lane[j]] = min(self.paras["max_spd"][type],
                                                                           self.paras["max_acc"][
                                                                               type] * delta_T_faster +
-                                                                          speed_vehicles2[-1][-1], speed_vehicles[i][j])
+                                                                          speed_vehicles2[-1][-1], own_spd)
                                     else:
                                         self.next_spd[cars_lane[j]] = min(self.paras["max_spd"][type],
                                                                           self.paras["max_acc"][
@@ -869,12 +878,23 @@ class SingleIntersection:
     def move_one_step_forward(self):
         traci.simulationStep()
 
+    def results_stem(self, control_type):
+        """This run's results file name without ".txt", as before for the labelled rates. A rate
+        without a label is written by its value ("ped0.05", "bike0.025") instead of stopping the
+        run at the end, and a cyclist rate other than the default 0.01 is added ("_MedBike"),
+        so runs that differ only in it get their own file (the HAC's results_name does the same)."""
+        p = self.paras
+        g_ped, g_bike = p["poisson_gamma_pedestrian"], p["poisson_gamma_bike"]
+        ped = self.PED_LABELS.get(g_ped, f"ped{g_ped}")
+        bike = "" if g_bike == 0.01 else "_" + self.BIKE_LABELS.get(g_bike, f"bike{g_bike}")
+        weights = f"_{p['weight(Vehicles/Pedestrians/Bikes)']}" if control_type == "multi_scale" else ""
+        return (f"{control_type}_penetration({p['penetration']})_EVratio({p['ratio_ev']})_{p['ped_phasing']}"
+                f"_{p['ped_subsetting']}_{p['ped_demand_symmetry']}{weights}_{ped}{bike}"
+                f"_seed({p.get('random_seed', 1)})")
+
     def performance_results(self, phase_list_multi, duration_list_multi, network_type, volume_type, control_type, step):
-        data_dir = os.path.dirname(os.path.realpath(__file__)) + "/simulation_data"
-        data_dir_next = data_dir + "/" + network_type
-        queue_file = (data_dir_next + "/queues_" + control_type + "_" + volume_type + "_pene_" + str(int(self.paras["penetration"] * 100)) + ".xml")
-        tripinfo_file = (data_dir_next + "/tripinfo_" + control_type + "_" + volume_type + "_pene_" + str(int(self.paras["penetration"] * 100)) + ".xml")
-        SSMinfo_file = (data_dir_next + "/SSMinfo_" + control_type + "_pene_" + str(int(self.paras["penetration"] * 100)) + ".xml")
+        # This run's own SUMO outputs (start_sumo names them after the run).
+        queue_file, tripinfo_file, SSMinfo_file = self.queue_file, self.trip_file, self.ssm_file
 
         self.get_average_delay_endtime(tripinfo_file)
         self.get_average_queue_length_endtime(queue_file)
@@ -907,27 +927,11 @@ class SingleIntersection:
         print(f"The time of simulation termination in {control_type} scenario:",step/2)
 
 
-        if self.paras["poisson_gamma_pedestrian"] == 0.01:
-            a = "LowPed"
-        elif self.paras["poisson_gamma_pedestrian"] == 0.04:
-            a = "MedPed"
-        elif self.paras["poisson_gamma_pedestrian"] == 0.07:
-            a = "HighPed"
-
-        if self.paras["poisson_gamma_bike"] == 0.01:
-            b = "LowBike"
-        elif self.paras["poisson_gamma_bike"] == 0.02:
-            b = "MedBike"
-        elif self.paras["poisson_gamma_bike"] == 0.03:
-            b = "HighBike"
-        else:
-            raise
-
-        seed_tag = f"_seed({self.paras.get('random_seed', 1)})"
-        if control_type == "multi_scale":
-            file_name = f"Results/{control_type}_penetration({self.paras['penetration']})_EVratio({self.paras['ratio_ev']})_{self.paras['ped_phasing']}_{self.paras['ped_subsetting']}_{self.paras['ped_demand_symmetry']}_{self.paras['weight(Vehicles/Pedestrians/Bikes)']}_{a}{seed_tag}.txt"
-        else:
-            file_name = f"Results/{control_type}_penetration({self.paras['penetration']})_EVratio({self.paras['ratio_ev']})_{self.paras['ped_phasing']}_{self.paras['ped_subsetting']}_{self.paras['ped_demand_symmetry']}_{a}{seed_tag}.txt"
+        # The repo's Results/ folder, wherever main.py is started from (a relative "Results/"
+        # failed at the very end when the current folder had none).
+        results_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), "Results")
+        os.makedirs(results_dir, exist_ok=True)
+        file_name = os.path.join(results_dir, self.results_stem(control_type) + ".txt")
         with open(file_name, 'w') as file:
             file.write(f"average fuel consumption (external model) for CAVs {control_type} (in mg): {self.fuel_total_cav_external_model / max(len(self.paras['veh_id_with_ev']['cav_ice']),1)}\n")
             file.write(f"average fuel consumption (external model) for HDVs {control_type} (in mg): {self.fuel_total_hdv_external_model / max(len(self.paras['veh_id_with_ev']['hdv_ice']),1)}\n")
@@ -964,12 +968,16 @@ class SingleIntersection:
 
         tree = ET.parse(file)
         root = tree.getroot()
-        conflict_cnt_BikeVeh= []
-        conflict_cnt_BikeBike= []
-        conflict_cnt_VehVeh= []
-        cntt = 0
+        # Each pair of road users counts once, in the group its two members make. Every car and
+        # bike carries SUMO's SSM device, so a close call is usually logged twice, once from each
+        # side (ego A / foe B and ego B / foe A). The pairs used to go in lists checked with
+        # `"bike" in foe or "bike" in ego and pair not in list`, which Python reads as
+        # `A or (B and C)`: with a bike as the foe the pair was added again, and a car-bike pair
+        # already counted fell through to the car-car group.
+        conflict_cnt_BikeVeh = set()
+        conflict_cnt_BikeBike = set()
+        conflict_cnt_VehVeh = set()
         for conflict in root.findall('.//conflict'):
-            cntt += 1
             ego = conflict.attrib['ego']
             foe = conflict.attrib['foe']
             for measure in conflict:
@@ -981,14 +989,14 @@ class SingleIntersection:
                     # edgeID, lanePosition, laneIndex = traci.simulation.convertRoad(x, y, isGeo=False)
                     # out_edge_ids= [x[:-2] for x in self.paras["network_graph"][inter_id]["outgoing_veh"].keys()]
                     # if edgeID not in out_edge_ids:
-                    # print(foe)
-                    # print(ego)
-                    if "bike" in foe and "bike" in ego and set([foe, ego]) not in conflict_cnt_BikeBike:
-                        conflict_cnt_BikeBike.append(set([foe, ego]))
-                    elif "bike" in foe or "bike" in ego and set([foe, ego]) not in conflict_cnt_BikeVeh:
-                        conflict_cnt_BikeVeh.append(set([foe, ego]))
-                    elif float(value) <= 1:
-                        conflict_cnt_VehVeh.append(set([foe, ego]))
+                    pair = frozenset((ego, foe))
+                    ego_bike, foe_bike = "bike" in ego, "bike" in foe
+                    if ego_bike and foe_bike:
+                        conflict_cnt_BikeBike.add(pair)
+                    elif ego_bike or foe_bike:
+                        conflict_cnt_BikeVeh.add(pair)
+                    elif float(value) <= 1:       # car-car: a time to collision of 1 s or less
+                        conflict_cnt_VehVeh.add(pair)
                     break
 
 
@@ -1192,6 +1200,11 @@ class SingleIntersection:
                 except subprocess.TimeoutExpired:
                     proc.kill()
         time.sleep(2)  # extra buffer for filesystem flush
+        if self._own_route_file:    # the temporary route file __init__ made for this run
+            try:
+                os.remove(self.route_file)
+            except OSError:
+                pass
 
 
     def pedestrian_actuation(self, inter_id):

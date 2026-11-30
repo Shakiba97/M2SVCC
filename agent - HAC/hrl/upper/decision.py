@@ -6,7 +6,6 @@ cfg, plan, upper, tracker, option, weights, training, episode, stats, losses, de
 _last_cost, _lookahead (from WorldModelPlanner), and for the MPC warm start teacher,
 _network_state, _choice and demo_rows.
 """
-import random
 
 import numpy as np
 
@@ -36,7 +35,9 @@ class UpperDecisionMixin:
             return int(np.random.choice(legal))
         self._choice = (-1, "policy")
         if self.cfg.upper_lookahead:
-            if self.training and random.random() < self.cfg.lookahead_epsilon:
+            # NumPy, not Python's random: the repo's route generator reseeds Python's random with
+            # the traffic seed every episode; NumPy's generator follows agent_seed only.
+            if self.training and np.random.random() < self.cfg.lookahead_epsilon:
                 return int(np.random.choice(legal))
             return self._lookahead(obs, ped_counts, ped_delays, mask)
         return self.upper.act(s_up, mask, deterministic=not self.training)

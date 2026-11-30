@@ -51,6 +51,7 @@ class HRLIntersection(SingleIntersection):
         self.trip_file = os.path.join(self.sim_dir, f"tripinfo_{label}.xml")
         self.ssm_file = os.path.join(self.sim_dir, f"ssm_{label}.xml")
         self.tracked = {}            # vid -> {"lane", "s_stop", "link", "on_lane"}
+        self._delay_seen = {}        # vid -> (sim time, delay then, delay gained in that step)
         self.controlled = set()      # CAVs currently under RL speed control
         self.cav_ids = paras["cav_ids"]
         self.ev_ids = paras["veh_id_with_ev"]["cav_ev"] | paras["veh_id_with_ev"]["hdv_ev"]
@@ -154,11 +155,14 @@ class HRLIntersection(SingleIntersection):
             for vid in traci.lane.getLastStepVehicleIDs(lane):
                 on_lane[vid] = j
         present = set(traci.vehicle.getIDList())
+        t_now = traci.simulation.getTime()
         ids, lane, x, v, acc, length, code, delay, link, odo, bike = [], [], [], [], [], [], [], [], [], [], []
+        delay_new = []
         exited, exited_kin = [], {}
         for vid in list(self.tracked) + [i for i in on_lane if i not in self.tracked]:
             if vid not in present:
                 self.tracked.pop(vid, None)
+                self._delay_seen.pop(vid, None)
                 exited.append(vid)
                 continue
             dist_driven = traci.vehicle.getDistance(vid)
@@ -180,6 +184,7 @@ class HRLIntersection(SingleIntersection):
             xi = dist_driven - tr["s_stop"]
             if not tr["on_lane"] and xi > self.cfg.L_exit:
                 self.tracked.pop(vid)
+                self._delay_seen.pop(vid, None)
                 exited.append(vid)
                 exited_kin[vid] = {"odo": dist_driven, "v": traci.vehicle.getSpeed(vid), "x": xi}
                 continue
@@ -189,8 +194,10 @@ class HRLIntersection(SingleIntersection):
             v.append(traci.vehicle.getSpeed(vid))
             acc.append(traci.vehicle.getAcceleration(vid))
             length.append(traci.vehicle.getLength(vid))
-            delay.append(traci.vehicle.getTimeLoss(vid) if self.cfg.upper_delay == "time_loss"
-                         else traci.vehicle.getWaitingTime(vid))
+            d_now = (traci.vehicle.getTimeLoss(vid) if self.cfg.upper_delay == "time_loss"
+                     else traci.vehicle.getWaitingTime(vid))
+            delay.append(d_now)
+            delay_new.append(self._delay_gained(vid, d_now, t_now))
             lk = tr["link"] if tr["on_lane"] else -1
             link.append(lk)
             code.append(char_code(state[lk]) if lk >= 0 else GREEN)
@@ -200,11 +207,26 @@ class HRLIntersection(SingleIntersection):
         return {"ids": ids, "index": {vid: i for i, vid in enumerate(ids)}, "exited": exited,
                 "exited_kin": exited_kin,
                 "lane": arr(lane, np.int64), "x": arr(x), "v": arr(v), "a": arr(acc), "L": arr(length),
-                "delay": arr(delay), "link": arr(link, np.int64), "code": arr(code, np.int64), "odo": arr(odo),
+                "delay": arr(delay), "delay_new": arr(delay_new), "link": arr(link, np.int64), "code": arr(code, np.int64), "odo": arr(odo),
                 "is_cav": np.array([vid in self.cav_ids for vid in ids], dtype=bool),
                 "is_ev": np.array([vid in self.ev_ids for vid in ids], dtype=bool),
                 "is_bike": np.array(bike, dtype=bool),
                 "state_string": state}
+
+    def _delay_gained(self, vid, d_now, t_now):
+        """Delay vid gained in the last simulation step. SUMO's time loss never falls and its
+        waiting time falls only by resetting to 0, so the gain is d_now - d_prev, or d_now after
+        a reset. A road user seen for the first time has just entered tracking on its departure
+        lane: at most one step's worth. A second call in the same step returns the same gain."""
+        seen = self._delay_seen.get(vid)
+        if seen is not None and seen[0] == t_now:
+            return seen[2]
+        if seen is None:
+            gained = min(d_now, self.cfg.dt)
+        else:
+            gained = d_now - seen[1] if d_now >= seen[1] else d_now
+        self._delay_seen[vid] = (t_now, d_now, gained)
+        return gained
 
     def leaders(self, obs, vids, lookahead=250.0):
         """Bumper gap, speed and last acceleration of each vehicle's leader: the nearest vehicle
@@ -299,15 +321,30 @@ class HRLIntersection(SingleIntersection):
             q[b], n[b], d[b] = self._road_lane_stats(obs, J + b)
         return q, n, d
 
+    def new_delay_rates(self, obs):
+        """Per car lane and per bike lane: the delay its road users before the line gained in the
+        last step, per second (sum of obs["delay_new"] / dt). With time loss a stopped road user
+        adds 1 and one at half its ideal speed 0.5; with waiting time, the halting count."""
+        J = len(self.plan.lane_ids)
+        r = np.zeros(len(self.plan.road_lane_ids))
+        if len(obs["ids"]):
+            before = obs["x"] < 0
+            np.add.at(r, obs["lane"][before], obs["delay_new"][before] / self.cfg.dt)
+        return r[:J], r[J:]
+
     def pedestrian_stats(self, network_state):
-        """N_m waiting pedestrians and D_m their mean waiting time, per crossing."""
+        """Per crossing: N_m pedestrians waiting for it, D_m their mean waiting time, and the
+        waiting they gained in the last step, per second (each standing pedestrian adds 1)."""
         demand = network_state[self.tls]["pedestrian_demand_current"]
-        counts, delays = {}, {}
+        dt = self.cfg.dt
+        counts, delays, gained = {}, {}, {}
         for c in self.plan.crossing_ids:
             peds = list(demand.get(c, ()))
+            waits = [traci.person.getWaitingTime(p) for p in peds]
             counts[c] = len(peds)
-            delays[c] = float(np.mean([traci.person.getWaitingTime(p) for p in peds])) if peds else 0.0
-        return counts, delays
+            delays[c] = float(np.mean(waits)) if peds else 0.0
+            gained[c] = float(sum(min(w, dt) for w in waits)) / dt
+        return counts, delays, gained
 
     # ------------------------------------------------------------------ control
     def command_accelerations(self, vids, a_star, v_now):

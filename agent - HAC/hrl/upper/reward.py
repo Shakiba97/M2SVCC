@@ -2,11 +2,32 @@
 
 r_upper = -scale [alpha r_veh + beta r_ped + gamma r_bike + switch_cost 1(phase changed)]
           - lambda_cbf sum (a_raw - a*)^2
-is assembled in upper/decision.py (UpperDecisionMixin._finish_option) from these sums,
-accumulated over the option in hac_loop.py. By default lambda_cbf = 0 and every phase change
-costs switch_cost, like the MPC's f_transit (README Departures).
+is assembled in upper/decision.py (UpperDecisionMixin._finish_option) from these per-second
+terms, integrated over the option in hac_loop.py. By default lambda_cbf = 0 and switch_cost = 0;
+a positive switch_cost charges every phase change, like the MPC's f_transit (README Departures).
+
+cfg.upper_delay_charge picks what each step charges (README Departures):
+  "new"          new_delay_cost_terms: the delay road users gained in that step, so every lost
+                 second is charged once and the episode's sum is the total delay;
+  "accumulated"  upper_cost_terms: all the delay they have built up so far (Sec. 7.1 as
+                 written), so a lost second is charged again every step until the road user
+                 crosses.
 """
 import numpy as np
+
+
+def new_delay_cost_terms(lane_rate, ped_rate, bike_rate=None):
+    """Delay gained per second right now, summed: car lanes, crossings, bike lanes.
+
+    lane_rate[j]: delay gained in the last step by the road users before the line on car lane j,
+    per second (SUMOEnv.new_delay_rates; a stopped road user adds 1); ped_rate[m]: the same for
+    the pedestrians waiting for crossing m (each standing pedestrian adds 1); bike_rate[n]: the
+    cyclists on bike lane n (cyclists in a car lane are in that lane's rate).
+    """
+    veh = float(np.sum(lane_rate))
+    ped = float(np.sum(ped_rate))
+    bike = float(np.sum(bike_rate)) if bike_rate is not None else 0.0
+    return veh, ped, bike
 
 
 def upper_cost_terms(lane_n, lane_d, ped_n, ped_d, bike_n=None, bike_d=None):

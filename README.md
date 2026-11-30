@@ -13,7 +13,7 @@ Within a Python-based environment, the system operates in a closed loop where tr
 | Dependency | Version | Notes |
 |------------|---------|-------|
 | Python | 3.12 | |
-| [GAMS](https://www.gams.com/download/) | 46.5 | Requires valid license; see [Python API setup](https://www.gams.com/latest/docs/API_PY_GETTING_STARTED.html) |
+| [GAMS](https://www.gams.com/download/) | 46.5 | Requires valid license; see [Python API setup](https://www.gams.com/latest/docs/API_PY_GETTING_STARTED.html). `agent/mpc_agent.py` expects it in `/opt/gams` (`gams_dir`) |
 | [SUMO](https://eclipse.dev/sumo/) | 1.20.0 | Must be on `PATH`; set `SUMO_HOME` env variable |
 | numpy | latest | |
 | matplotlib | latest | |
@@ -32,8 +32,13 @@ M2SVCC/
 │   ├── mpc_agent.py             # MPC agent: orchestrates A1/A2/A3 control loop
 │   └── gams_models/             # GAMS files for A2 (signal) and A3 (trajectory) optimization
 │
+├── agent - HAC/                 # Hierarchical RL agent (HAC) on the same environment; see its README
+│
 ├── environment/
-│   └── single_intersection.py   # SUMO interface: network builder, TraCI I/O, metrics
+│   ├── single_intersection.py   # SUMO interface: TraCI I/O, state estimation, signal commands, metrics
+│   ├── sumo_network_reader.py   # Reads lanes, crossings and phases from the .net.xml
+│   ├── sumo_routes_generator.py # Writes the vehicle, cyclist and pedestrian routes
+│   └── network_model/           # SUMO networks, signal programs (.add.xml) and .sumocfg files
 │
 ├── configs/
 │   └── set_parameters.py        # All model parameters: phasing, turning treatments, demand
@@ -48,8 +53,19 @@ M2SVCC/
 ## Running the Model
 
 ```bash
-python main.py
+python main.py                                   # multi_scale (M2SVCC), asymmetric volumes
+python main.py --seed 30000                      # sets both random_seed (arrivals) and the SUMO seed
+python main.py --control actuated --volume symmetric
 ```
+
+| Option | Values | Default |
+|---|---|---|
+| `--control` | `multi_scale` (M2SVCC), `actuated`, `fixed_time` | `multi_scale` |
+| `--volume` | `asymmetric`, `symmetric` | `asymmetric` |
+| `--seed` | integer; overrides `random_seed` and the SUMO seed | `random_seed` in `configs/set_parameters.py` |
+
+`main.py` opens `sumo-gui`. `actuated` exists only for Concurrent phasing (its `.sumocfg` files
+are `single_intersection_actuated_Concurrent_(<turning treatment>).sumocfg`).
 
 The script will:
 1. Initialize the SUMO intersection environment and load network parameters from `configs/`
@@ -60,18 +76,51 @@ The script will:
 Ensure GAMS and SUMO are installed and accessible on your `PATH` before running.
 
   
-> **Signal phasing** (concurrent vs exclusive) and **turning treatment** (permitted, protected, LPI/LBI, delayed right turn) are configured in `configs/set_parameters.py`.
+> **Signal phasing** (concurrent vs exclusive) and **turning treatment** (permitted, protected, LPI, delayed right turn) are configured in `configs/set_parameters.py`.
 
 #### Key parameters (`configs/set_parameters.py`)
 
-| Parameter | Description | Options |
+| Parameter | Description | Options (default first) |
 |---|---|---|
-| `phasing` | Active user crossing type | `concurrent`, `exclusive` |
-| `turning_treatment` | Vehicle-pedestrian conflict handling | `permitted`, `protected`, `LPI`, `LBI`, `delayed` |
-| `bike_mode` | Cyclist infrastructure | `separated`, `mixed` |
-| `vehicle_types` | Powertrain mix | `ICE`, `EV` (combinable) |
-| `ped_demand` | Pedestrian arrival rate | float (veh/s) |
-| `bike_demand` | Cyclist arrival rate | float (veh/s) |
+| `ped_phasing` | Pedestrian and cyclist phasing | `"Concurrent"`, `"Exclusive"` (`"Hybrid"` has GAMS and SUMO files but cannot run: `main.py` and the MPC agent do not handle it) |
+| `ped_subsetting` | Turning treatment, Concurrent only | `"permitted_right"`, `"protected_right"`, `"LPI"`, `"delayed_turn"` |
+| `weight(Vehicles/Pedestrians/Bikes)` | Weights of the three modes in the signal-level (MILP) objective | `(0.5, 0.1, 0.3)` |
+| `penetration` | Share of CAVs among cars | `1` |
+| `ratio_ev` | Share of electric vehicles | `0.5` |
+| `poisson_gamma_pedestrian` | Pedestrian arrival rate | `0.01` (LowPed), `0.04` (MedPed), `0.07` (HighPed) |
+| `poisson_gamma_bike` | Cyclist arrival rate | `0.01` (LowBike), `0.02` (MedBike), `0.03` (HighBike) |
+| `ped_demand_symmetry` | Pedestrian demand pattern | `"Asymmetric"`, `"Symmetric"` |
+| `low_volume_veh`, `high_volume_veh` | Through volume range, veh/h, rising over the run. `--volume asymmetric`: W→E and S→N get this range, E→W and N→S half of it; `symmetric`: every direction gets 0.75 × the range | `400`, `600` |
+| `left_right_ratio` | Left and right turns as a share of the through volume | `1/6` |
+| `random_seed` | Seed of the generated arrivals (`--seed` overrides it) | `23423` |
+| `simulation_duration` | Seconds of generated demand | `900` |
+
+Yellow, all-red, flashing don't-walk and LPI times follow from `ped_phasing` and `ped_subsetting`.
+
+#### Outputs and known limitations
+
+- Each run writes one text file to the repo's `Results/` folder (wherever `main.py` is started
+  from), named after the control type, penetration, EV ratio, phasing, turning treatment,
+  pedestrian demand symmetry, weights (`multi_scale` only), pedestrian level, cyclist level and
+  `random_seed`, e.g. `multi_scale_penetration(1)_EVratio(0.5)_Concurrent_permitted_right_Asymmetric_(0.5, 0.1, 0.3)_LowPed_seed(23423).txt`.
+  The cyclist level is added only when it is not the default 0.01 (`_MedBike`, `_HighBike`),
+  so earlier file names stay the same. A rate outside the table above is written by its value
+  (`ped0.05`, `bike0.025`).
+- The vehicle volume type (`--volume`) is not in the results file name: runs that differ only
+  in it write the same file.
+- The SUMO queue, tripinfo and SSM outputs of each run go to
+  `environment/simulation_data/single_intersection/` under the run's name (its results file
+  name plus the volume type, with spaces and commas replaced by `_`), and are kept, about
+  5–10 MB per run. The SSM file is what the conflict counts are computed from: each pair of
+  road users counts once, in its group (bike–bike and vehicle–bike: minimum TTC ≤ 1.5 s;
+  vehicle–vehicle: ≤ 1 s). Results files written before 30 Nov 2026 counted each car–bike pair about twice and put most of the others in the car–car count (a precedence slip in `get_number_of_conflicts`, fixed on 30 Nov 2026).
+- **Runs can go in parallel** (different seeds, settings or control types): each run writes its
+  routes to its own temporary file, which SUMO gets through `--route-files` instead of the
+  `.sumocfg`'s `network_model/single_intersection.rou.xml`, and solves its GAMS models in its
+  own temporary folder (`MpcAgent.work_dir`, deleted by `MpcAgent.close()` at the end; a run
+  that fails keeps it, with GAMS's listing files).
+- "number of times each phase happened" in the results is the phase's total seconds divided
+  by 5 (seconds in 5 s steps), not a count of how often the phase started.
 
 ## Key Results
 

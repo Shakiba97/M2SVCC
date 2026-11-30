@@ -41,7 +41,10 @@ def train_residuals(model, buffer, cfg, steps, log_every=200, printer=print):
         return []
     history = []
     for it in range(steps):
-        loss = unrolled_loss(model, buffer, random.sample(index, min(cfg.wm_batch, len(index))), cfg.wm_K, cfg.wm_lambda_v)
+        # NumPy, not Python's random, which the repo's route generator reseeds with the traffic
+        # seed every episode: the minibatches follow agent_seed only.
+        pick = np.random.choice(len(index), min(cfg.wm_batch, len(index)), replace=False)
+        loss = unrolled_loss(model, buffer, [index[i] for i in pick], cfg.wm_K, cfg.wm_lambda_v)
         if loss is None:
             continue
         opt.zero_grad()

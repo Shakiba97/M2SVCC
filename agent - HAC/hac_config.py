@@ -161,13 +161,22 @@ class HACConfig:
     #                  - lambda_cbf * sum corr^2, with lambda_cbf = 0 by default (README Departures).
     # The weights are shares that sum to 1, as the preference-conditioned weights (drawn from a
     # Dirichlet) do; the overall size of r_upper is set by upper_reward_scale. r_veh, r_ped and
-    # r_bike share one unit (road users x their mean delay, road-user-seconds of delay per
-    # second), so equal shares charge every lost second the same whoever loses it. The same
-    # weights go into the MPC teacher's paras.
+    # r_bike share one unit (seconds of delay), so with upper_delay_charge = "new" equal shares
+    # charge every lost second the same whoever loses it. The same weights go into the MPC
+    # teacher's paras.
     alpha: float = 1 / 3
     beta: float = 1 / 3
     gamma_bike: float = 1 / 3
-    upper_reward_scale: float = 1e-3         # TUNE
+    # What each 0.5 s step charges for the road users before the line (README Departures):
+    # "new": only the delay they gained in that step (a stopped road user 0.5 s, a waiting
+    # pedestrian 0.5 s), so every lost second is charged once and an episode's sum is the total
+    # delay, the quantity the results report. "accumulated": all the delay each has built up so
+    # far (n_j d_j, N_m D_m; Sec. 7.1 as written), so a second lost is charged again every step
+    # until the road user crosses; its sums are far larger, so use it with
+    # upper_reward_scale=0.001.
+    upper_delay_charge: str = "new"
+    # 0.02 puts r_upper at about 1 per option in busy traffic with "new".
+    upper_reward_scale: float = 0.02         # TUNE
     upper_reward_mode: str = "integrated"    # "integrated" over the option, or "end_of_window"
     # Delay of each vehicle and cyclist before the line in r_upper and S_upper: "time_loss"
     # (SUMO getTimeLoss: counts slowing down, never resets) or "waiting" (getWaitingTime: time
@@ -177,11 +186,12 @@ class HACConfig:
     # CBF term of r_upper. 0 drops it: corr^2 measures the lower policy's own errors more than the
     # braking a phase switch demands (README Departures). 0.01 = Sec. 7.1 as written.
     lambda_cbf: float = 0.0
-    # Cost of one phase change, like f_transit in the MPC's GAMS objective (README Departures), in
-    # the unit of the integrated delay sums: about 5 vehicles held one more 5 s option after
-    # 20 s of delay each (5 x (5 x 20 + 5^2 / 2) = 560). Outside the shares alpha, beta, gamma.
-    # 0 = Sec. 7.1 as written.
-    switch_cost: float = 500.0               # TUNE
+    # Extra cost of one phase change, like f_transit in the MPC's GAMS objective, in seconds of
+    # delay ("new"). 0 (default, Sec. 7.1 as written): a change already costs the delay of
+    # everyone waiting through its clearance, which grows with demand. Set it (e.g. 25 = 5 road
+    # users held one more 5 s option, the GAMS's 5 vehicle-steps) only if the upper level flips
+    # phases back and forth. Outside the shares alpha, beta, gamma (README Departures).
+    switch_cost: float = 0.0                 # TUNE
     preference_conditioned: bool = False     # append (alpha, beta, gamma) to S_upper and sample them per episode
     # Lower (Guo et al. 2021 units: metres)
     w_f: float = 4.5                         # ICE fuel weight (Guo et al.)

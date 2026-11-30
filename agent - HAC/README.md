@@ -41,7 +41,7 @@ $PY tests/test_cbf.py                  # barrier checks, no SUMO
 $PY tests/test_world_model.py          # rollout checks, no SUMO
 $PY tests/test_bike_setup.py           # signal timelines of every set-up, cyclist model, state sizes
 $PY tests/test_demand.py               # sampled training demand and its route file, no SUMO
-$PY tests/test_reward.py               # red-meter credit and its cap; time loss and lane delay sums, no SUMO
+$PY tests/test_reward.py               # red-meter credit and its cap; time loss, lane delay sums, new-delay charging, no SUMO
 
 $PY stage0_world_model.py --run-name phase1 --episodes 6   # Stage 0: B_model + residuals
 $PY train.py --run-name phase1                             # Phase A/B training
@@ -53,7 +53,9 @@ $PY evaluate.py --run-name phase1 --set upper_lookahead=True   # same agent with
 Any `HACConfig` field ([hac_config.py](hac_config.py)) can be overridden with
 `--set name=value` (repeatable) or `--config file.json`. Outputs go to `runs/<run-name>/`:
 `config.json`, `train_log.csv`, `checkpoints/`, `results/` and `eval/` or `eval_lookahead/` (repo-format results
-files; `evaluate.py --out` names another folder), `world_model.pt`, `b_model.pt`, `world_model_validation.json`, and `sim/` (each run's SUMO route file and tripinfo/queue outputs; HAC does not touch
+files; `evaluate.py --out` names another folder), `world_model.pt`, `b_model.pt`, `world_model_validation.json`, and `sim/` (each episode's SUMO route file and tripinfo, queue and SSM outputs; evaluations are
+named `<eval folder>_<ped>_<bike>_<seed>` or `<eval folder>_sampled_<seed>`, so the files behind
+every results file are kept; HAC does not touch
 `environment/network_model/single_intersection.rou.xml`, which `main.py` uses).
 
 Smoke-tested on short (120–180 s) simulations; a full 900 s episode takes several minutes
@@ -238,8 +240,9 @@ These are implementation choices; each is a config flag or a single place in the
 5. **r_ped** is read as Σ_m N_m · D_m (pedestrians waiting for crossing m × their mean wait).
    In Sec. 3.2 `q_m^p` denotes the binary crossing permission; reading it that way would make
    r_upper penalise serving pedestrians.
-6. **r_upper integration.** `upper_reward_mode = "integrated"` (default) sums Σ n_j d_j Δt over
-   the option; `"end_of_window"` uses the window-end values × duration, the literal formula.
+6. **r_upper integration.** `upper_reward_mode = "integrated"` (default) adds each step's
+   cost × Δt over the option (the delay gained in the step, Departure 7); `"end_of_window"`
+   uses the window-end values × duration, the literal formula.
 7. **S_upper:** every road-user group enters as a count and a mean delay, the two factors
    r_upper charges for it: per car lane n_j (road users before the line) and d_j (their mean
    delay), plus q_j (halting) and v_j (mean speed); N_m, D_m per crossing served by some phase
@@ -285,12 +288,12 @@ These are implementation choices; each is a config flag or a single place in the
     errors separately.
 14. **Reward weights** default to equal shares, α = β = γ = 1/3. They sum to 1, like the
     preference-conditioned weights (drawn from a Dirichlet), and `upper_reward_scale` sets the
-    overall size of r_upper. The three terms are not normalised per group; they share a unit (road users ×
-    their mean delay, road-user-seconds of delay per second), so equal weights charge every lost
-    second the same, whether a vehicle, a pedestrian or a cyclist loses it (a vehicle counts
-    once, whatever its occupancy). N_m · D_m and n_j · d_j are totals: the count and the mean
-    are over the same road users (everyone before the line, for car and bike lanes; a stopped
-    road user loses one second per second under either delay). The repo's MPC default
+    overall size of r_upper. The three terms are not normalised per group; they share a unit
+    (seconds of delay), and with `upper_delay_charge = "new"` (Departure 7) each lost second is
+    charged once, so equal weights charge every lost second the same, whether a vehicle, a
+    pedestrian or a cyclist loses it (a vehicle counts once, whatever its occupancy). With
+    `"accumulated"` that does not hold: a second lost is charged again every step until the
+    road user crosses. The repo's MPC default
     `weight(Vehicles/Pedestrians/Bikes)` is (0.5, 0.1, 0.3), and its equal-weight runs in
     `Results/Bike-Pedestrian/` use (0.33, 0.33, 0.33). The MPC's GAMS objective scales its
     terms differently, so the same weights do not mean the same trade-off in both. With
@@ -350,21 +353,21 @@ These are implementation choices; each is a config flag or a single place in the
    signal-level objective has no such term either (its safety is in constraints), so without it
    both controllers' signal levels trade off delay only. `--set lambda_cbf=0.01` restores
    Sec. 7.1. `corr2` is still accumulated per option.
-5. **A cost per phase change in r_upper, like the MPC's `f_transit`.** The MPC's signal level
-   charges `Wv · 5 · f_transit`, f_transit being the number of phase changes in its horizon, on
-   top of the waiting (its throughput term). r_upper adds `switch_cost` (default 500, TUNE) inside
-   the scale bracket for an option that changes phase (`n_clear > 0`), and the lookahead adds it
-   too:
-   `r_upper = −scale · [α r_veh + β r_ped + γ r_bike + switch_cost · 1(change)]`. The two units
-   differ: the GAMS counts vehicle-steps not yet served, r_upper integrated waiting. The default
-   is about 5 vehicles held one more 5 s option after waiting 20 s each,
-   5 × (5 · 20 + 5²/2) ≈ 560, matching the GAMS's 5 vehicle-steps per change. Unlike the GAMS,
-   the cost sits outside the shares α, β, γ: it charges the switch itself, not one group's
-   waiting, and stays when preference-conditioned weights draw a small α. The clearance already
-   costs waiting, so this is an extra damper on switching, as `f_transit` is in the MPC
-   (whose comment says it was added to stabilise the solve). The switch part of
-   `r_upper_sum` is `upper_reward_scale · switch_cost · phase_changes`. `switch_cost = 0`
-   restores Sec. 7.1.
+5. **An optional cost per phase change, like the MPC's `f_transit`; off by default
+   (`switch_cost = 0`, Sec. 7.1 as written).** The MPC's signal level charges
+   `Wv · 5 · f_transit`, f_transit being the number of 5 s change steps in its 30 s plan: a
+   fixed price per change, whatever the demand, on top of its throughput term (whose comment
+   says it was added to stabilise the solve). r_upper can add `switch_cost` inside the scale
+   bracket for an option that changes phase (`n_clear > 0`), and the lookahead adds it too:
+   `r_upper = −scale · [α r_veh + β r_ped + γ r_bike + switch_cost · 1(change)]`. It is 0 by
+   default because a change already costs the delay of everyone waiting through its clearance,
+   and that cost grows with demand; a fixed fee would weigh most in light traffic, where
+   switching is cheap, and least in heavy traffic. Set it only if the upper level flips phases
+   back and forth. In seconds of delay, 25 is 5 road users held one more 5 s option, the
+   GAMS's 5 vehicle-steps per change; it sits outside the shares α, β, γ (unlike the GAMS,
+   where it is inside `Wv`), so at equal shares 25 weighs as much as about 15 road users held
+   one more option. The switch part of `r_upper_sum` is
+   `upper_reward_scale · switch_cost · phase_changes`.
 6. **Delay is time loss, over every road user before the line (Sec. 7.1).** Sec. 7.1 charges
    q_j w_j: halting road users × their waiting time. SUMO's waiting time counts only seconds
    below 0.1 m/s and goes back to 0 whenever the road user moves, so it misses (a) delay
@@ -385,9 +388,32 @@ These are implementation choices; each is a config flag or a single place in the
    noise rather than bias. Pedestrians keep their waiting time: they stand still while they
    wait. `upper_delay = "waiting"` uses SUMO's waiting time in the same sums (still over every
    road user before the line, so the count fix stays).
+7. **Each step charges only the delay gained in it (Sec. 7.1): `upper_delay_charge = "new"`.**
+   Sec. 7.1's q_j w_j (and n_j d_j, N_m D_m) is the delay road users have built up so far.
+   Charged every step, a second lost stays in the sum, and is charged again, every step until
+   the road user crosses: a car stopped 10 s at the line costs 0.5 × (0.5 + 1 + … + 10) = 52.5,
+   not 10, and a second lost far upstream costs more than one lost at the line. An episode's
+   r_upper is then the time integral of the delay in the system, not the total delay the
+   results report, and equal weights do not charge every lost second the same. With
+   `upper_delay_charge = "new"` (default) each 0.5 s step charges the delay gained in that
+   step by the road users before the line: SUMO's time loss (or waiting time) now minus at the
+   previous step for each vehicle and cyclist (`SUMOEnv.new_delay_rates`), and 0.5 s for each
+   standing pedestrian waiting for a crossing. A stopped road user adds 0.5 s per step, one at
+   half its ideal speed 0.25 s. Over an episode r_upper sums each lost second once, which is
+   the time loss behind `veh_time_loss` and `bike_time_loss` (before the line) and the
+   pedestrians' waiting time; the MPC's main vehicle term `f_throughput` (vehicle-steps not yet
+   served) also charges every step the same. The step's delay is charged to the option in
+   force during the step. The lookahead charges the delay gained along its rollout
+   (`LaneWorldModel.new_delay`) and, for each crossing, its waiting pedestrians × the seconds
+   before it gets the walk. The sums are much smaller (10 instead of 52.5 for that car, and
+   the gap grows with the wait), so `upper_reward_scale` is 0.02 instead of 0.001. S_upper
+   keeps n_j and d_j: the built-up delay tells the critic who has waited long. `"accumulated"`
+   with `upper_reward_scale=0.001` restores the previous charging (add `switch_cost=500` for
+   the previous phase-change cost).
 
 ## Known limitations
 
+- **Conflict counts in results files written before 30 Nov 2026** (MPC, actuated and HAC) counted each car–bike pair about twice and put most of the others in the car–car count (a precedence slip in `get_number_of_conflicts`, fixed on 30 Nov 2026). Each pair of road users now counts once, in its group (bike–bike and car–bike: minimum TTC ≤ 1.5 s; car–car: ≤ 1 s). Old MPC files cannot be recounted: every run overwrote the same SSM file. Old HAC evaluations kept one SSM file per seed (`eval_<seed>`), the last pedestrian and cyclist level's.
 - **Stored MPC results made before the last-link fix.** `MpcAgent.extract_signal_info` used to
   read `signal_state[:-1]`, so `ped_phase_map` missed link 33 (crossing c5) in the Exclusive,
   permitted_right and LPI networks. Phase 1 (whose only crossing is c5) was treated as serving
@@ -455,7 +481,9 @@ So the agent is never evaluated on traffic it was trained on, and every run is e
 the same traffic. The agents' own random numbers (network weights, SAC sampling, the random
 phases and warm-up actions) come from `agent_seed` (default 0), which every script applies at
 start-up (`common_cli.seed_agents`): the same `agent_seed` and settings repeat a run, and
-another `agent_seed` gives another training run on the same traffic. Small differences can
+another `agent_seed` gives another training run on the same traffic. The repo's route
+generator reseeds Python's `random` with the traffic seed every episode, so the HAC code draws
+only from NumPy and torch (the lookahead's ε draw and the world-model minibatches included). Small differences can
 remain from torch's multi-threaded arithmetic. Run the MPC and actuated baselines with the evaluation seeds
 (`main.py --seed 30000` … `30009`). The seeds of the files now in `Results/Bike-Pedestrian/`
 (600 … 4000) are not among them. Each run writes its own route file under `runs/<run>/sim/`,

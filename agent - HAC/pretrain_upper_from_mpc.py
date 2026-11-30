@@ -24,7 +24,7 @@ from hrl.runner import build_agents
 FIELDS = {"s": np.float32, "a": np.int64, "r": np.float32, "s2": np.float32, "done": np.float32,
           "duration": np.float32, "mask": np.float32, "mask2": np.float32}
 # Fields that change r_upper or the SMDP discount: recorded rewards are only valid if they match.
-REWARD_FIELDS = ("alpha", "beta", "gamma_bike", "upper_reward_scale", "upper_reward_mode", "lambda_cbf", "switch_cost", "upper_delay",
+REWARD_FIELDS = ("alpha", "beta", "gamma_bike", "upper_reward_scale", "upper_reward_mode", "lambda_cbf", "switch_cost", "upper_delay", "upper_delay_charge",
                  "window", "dt", "gamma_up", "preference_conditioned")
 
 

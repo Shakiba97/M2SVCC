@@ -24,8 +24,11 @@ import numpy as np
 import altair as alt
 from scipy import stats
 
-BASE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Results")
-OUT_DIR  = os.path.join(os.path.dirname(os.path.abspath(__file__)), "Results", "Concurrent figurs")
+# The bike-network results, Results/Bike-Pedestrian/<scenario>/. This script lives in
+# Results/Concurrent figurs/, so Results/ is its parent folder.
+RESULTS_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BASE_DIR = os.path.join(RESULTS_DIR, "Bike-Pedestrian")
+OUT_DIR  = os.path.join(BASE_DIR, "Concurrent figurs")
 
 PED_LEVELS = ["LowPed", "MedPed", "HighPed"]
 PED_LABEL  = {
@@ -170,76 +173,40 @@ def load_svcc(scenario_key, ped):
     return aggregate_paths(paths)
 
 
+SVCC_RE = re.compile(r"^\(1, 0, 0[^)]*\)$")   # the vehicle-only weight is SVCC, not M2SVCC
+
+
+def m2svcc_files(scenario_key, ped):
+    """M2SVCC result files of a scenario and pedestrian level, grouped by weight: every
+    multi_scale weight except SVCC's (1, 0, 0). The weights differ between demand levels
+    because they were retuned for each one, so all of them are kept."""
+    cfg = SCENARIOS[scenario_key]
+    d = os.path.join(BASE_DIR, cfg["dir"])
+    # Exclusive files carry their run's turn-type name (permitted_right, delayed_turn, with
+    # underscores), so everything between "Exclusive_" and "_Asymmetric_" is matched.
+    middle = r"Exclusive_.+" if scenario_key == "Exclusive" else rf"Concurrent_{re.escape(cfg['turn'])}"
+    pat = re.compile(rf"multi_scale_penetration\(1\)_EVratio\(0\.5\)_{middle}_Asymmetric_"
+                     rf"(\([^)]+\))_{re.escape(ped)}_seed\(\d+\)\.txt")
+    files = {}
+    for fname in sorted(os.listdir(d)):
+        m = pat.fullmatch(fname)
+        if m and not SVCC_RE.match(m.group(1)):
+            files.setdefault(m.group(1), []).append(os.path.join(d, fname))
+    return files
+
+
 def load_m2svcc(scenario_key, ped):
-    """
-    M2SVCC = multi-objective weight (not SVCC).
-    For Concurrent scenarios: pick the non-SVCC weight with the most seed files.
-    For Exclusive: pool all available multi_scale files for this ped level.
-    """
-    cfg  = SCENARIOS[scenario_key]
-    d    = os.path.join(BASE_DIR, cfg["dir"])
-
-    if scenario_key == "Exclusive":
-        # Turn type names (permitted_right, delayed_turn) contain underscores,
-        # so we match everything between "Exclusive_" and "_Asymmetric_".
-        pat = re.compile(
-            rf"multi_scale_penetration\(1\)_EVratio\(0\.5\)_Exclusive_.+_Asymmetric_"
-            rf"\([^)]+\)_{ped}_seed\((\d+)\)\.txt"
-        )
-        paths = [os.path.join(d, f) for f in os.listdir(d) if pat.fullmatch(f)]
-        return aggregate_paths(paths)
-
-    turn = cfg["turn"]
-    prefix = (
-        f"multi_scale_penetration(1)_EVratio(0.5)_Concurrent_{turn}_Asymmetric_"
-    )
-    svcc_re = re.compile(r"^\(1, 0, 0[^)]*\)$")
-
-    weight_files: dict[str, list[str]] = {}
-    for fname in os.listdir(d):
-        if not fname.startswith(prefix):
-            continue
-        rest = fname[len(prefix):]
-        wm = re.match(r"(\([^)]+\))_" + re.escape(ped) + r"_seed\(\d+\)\.txt$", rest)
-        if not wm:
-            continue
-        w = wm.group(1)
-        if svcc_re.match(w):
-            continue  # skip SVCC
-        weight_files.setdefault(w, []).append(os.path.join(d, fname))
-
-    if not weight_files:
-        return {m: [] for m in METRIC_ORDER}
-
-    # Use the weight with the most seed files
-    best = max(weight_files, key=lambda w: len(weight_files[w]))
-    return aggregate_paths(weight_files[best])
+    """M2SVCC = all multi-objective weights (not SVCC) of the scenario and pedestrian level,
+    pooled; aggregate_paths removes the outliers (IQR filter) per metric."""
+    return aggregate_paths([p for paths in m2svcc_files(scenario_key, ped).values() for p in paths])
 
 
 def get_best_m2svcc_weight(scenario_key, ped):
-    """Return the M2SVCC weight label used for a given scenario+ped (for annotation)."""
-    if scenario_key == "Exclusive":
-        return "pooled"
-    cfg   = SCENARIOS[scenario_key]
-    d     = os.path.join(BASE_DIR, cfg["dir"])
-    turn  = cfg["turn"]
-    prefix = f"multi_scale_penetration(1)_EVratio(0.5)_Concurrent_{turn}_Asymmetric_"
-    svcc_re = re.compile(r"^\(1, 0, 0[^)]*\)$")
-    weight_files: dict[str, int] = {}
-    for fname in os.listdir(d):
-        if not fname.startswith(prefix):
-            continue
-        rest = fname[len(prefix):]
-        wm = re.match(r"(\([^)]+\))_" + re.escape(ped) + r"_seed\(\d+\)\.txt$", rest)
-        if not wm:
-            continue
-        w = wm.group(1)
-        if svcc_re.match(w):
-            continue
-        weight_files[w] = weight_files.get(w, 0) + 1
-    if not weight_files:
+    """The M2SVCC weights pooled for a scenario and pedestrian level, with their file counts."""
+    files = m2svcc_files(scenario_key, ped)
+    if not files:
         return "N/A"
-    return max(weight_files, key=weight_files.get)
+    return " + ".join(f"{w} x{len(paths)}" for w, paths in files.items())
 
 
 # ── statistics ─────────────────────────────────────────────────────────────────
@@ -828,7 +795,7 @@ def make_chart():
     all_rows = build_rows()
 
     # Print M2SVCC weights used
-    print("\nM2SVCC weights selected per scenario × ped level:")
+    print("\nM2SVCC weights pooled per scenario × ped level (files per weight):")
     for scen in SCENARIO_ORDER:
         for ped in PED_LEVELS:
             w = get_best_m2svcc_weight(scen, ped)

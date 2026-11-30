@@ -1,7 +1,10 @@
 """ The MPC based agent. Currently, we only support the single_intersection scenario. """
 
+import glob
 import os
+import shutil
 import sys
+import tempfile
 import traci
 
 from gams import *
@@ -34,7 +37,15 @@ class MpcAgent:
         #gams_dir = "/Library/Frameworks/GAMS.framework/Versions/49/Resources/"
         #self.ws = GamsWorkspace(self.models_dir, system_directory=gams_dir, debug=1)
         gams_dir = "/opt/gams"
-        self.ws = GamsWorkspace(self.models_dir, system_directory=gams_dir, debug=1)
+        # Each agent runs its GAMS jobs in its own temporary folder, so runs in parallel do not
+        # share job files: the workspace names them _gams_py_gjo0, gjo1, ... from 0 in every
+        # process, and clear_redundant_gams_files deleted every _gams_* file in gams_models/,
+        # another run's included. The models are still read from gams_models/; the solver
+        # option files (scip.opt, read through mo.optfile = 1) are copied next to the jobs.
+        self.work_dir = tempfile.mkdtemp(prefix="m2svcc_gams_")
+        for opt_file in glob.glob(os.path.join(self.models_dir, "*.opt")):
+            shutil.copy(opt_file, self.work_dir)
+        self.ws = GamsWorkspace(self.work_dir, system_directory=gams_dir, debug=1)
         if paras["ped_phasing"] == "Concurrent":
             self.gams_file_slower = (self.models_dir + "/" + intersection_type + "_slower_Bikes_" + paras[
                 "ped_phasing"] + "_" + f"({paras['ped_subsetting']})" + ".gms")
@@ -743,13 +754,17 @@ class MpcAgent:
         }
 
     def clear_redundant_gams_files(self):
-        ## clear redundant gams files
-        for file in os.listdir(self.models_dir):
+        ## clear redundant gams files (this agent's own working folder only)
+        for file in os.listdir(self.work_dir):
             if file[0:6] == "_gams_":
                 try:
-                    os.remove(self.models_dir + "/" + file)
+                    os.remove(self.work_dir + "/" + file)
                 except PermissionError as e:
                     print(f"Failed to delete {file}: {e}")
+
+    def close(self):
+        """Delete this agent's GAMS working folder (call it when the run is over)."""
+        shutil.rmtree(self.work_dir, ignore_errors=True)
 
     def solve_single_intersection(self, inter_id,  paras, intersection_state):
         self.vehicle_ids = intersection_state["vehicle_id"]

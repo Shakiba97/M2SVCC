@@ -104,6 +104,16 @@ class WorldModelPlanner:
         return self._upper_state(tracker, q[:J].numpy(), n[:J].numpy(), d[:J].numpy(), v.numpy(), ped_counts,
                                  ped_delays, q[J:].numpy(), n[J:].numpy(), d[J:].numpy())
 
+    def _ped_wait_seconds(self, schedule, crossing):
+        """Seconds of a schedule before crossing gets its walk (all of it if it never does): how
+        long the pedestrians now waiting for it wait during the option. Arrivals are not predicted."""
+        link = self.plan.crossing_link.get(crossing)
+        if link is not None:
+            for p, idx in enumerate(schedule):
+                if self.plan.all_states[idx][link] in "Gg":
+                    return p * self.cfg.dt
+        return len(schedule) * self.cfg.dt
+
     def _advance_prediction(self, tracker, ped_counts, ped_delays, k, schedule, n_clear):
         """Tracker, pedestrian counts N_m and mean waits D_m at the end of the option: a crossing
         green in phase k is cleared; elsewhere the same pedestrians wait the option's length longer."""
@@ -173,15 +183,20 @@ class WorldModelPlanner:
             sched, n_clear = self.plan.option_schedule(self.tracker.k, int(k), self.n_window)
             codes = self._codes(sched, links)
             ya, yx = self._yield(sched, links, codes.numpy(), ped_counts)
-            _, _, end = self.wm.rollout(st, codes, ya, yx, self._green_start(codes, st), use_glosa=True)
+            xs, vs, end = self.wm.rollout(st, codes, ya, yx, self._green_start(codes, st), use_glosa=True)
             tr, peds, delays = self._advance_prediction(self.tracker, ped_counts, ped_delays, int(k), sched, n_clear)
             s_next = self._predicted_upper(end, tr, peds, delays)
             d = len(sched) * self.cfg.dt
             J = len(self.plan.lane_ids)
-            _, n, dl, _ = self._row_stats(end)
-            veh = float((n[:J] * dl[:J]).sum()) * d
-            bike = float((n[J:] * dl[J:]).sum()) * d
-            ped = sum(peds[c] * delays[c] for c in peds) * d
+            if self.cfg.upper_delay_charge == "new":     # delay gained during the option
+                gained = self.wm.new_delay(st, xs, vs, len(sched))
+                veh, bike = float(gained[:J].sum()), float(gained[J:].sum())
+                ped = sum(n_c * self._ped_wait_seconds(sched, c) for c, n_c in ped_counts.items())
+            else:                                        # built-up delay at option end x duration
+                _, n, dl, _ = self._row_stats(end)
+                veh = float((n[:J] * dl[:J]).sum()) * d
+                bike = float((n[J:] * dl[J:]).sum()) * d
+                ped = sum(peds[c] * delays[c] for c in peds) * d
             a, b, g = self.weights
             switch = self.cfg.switch_cost * (n_clear > 0)
             r = -self.cfg.upper_reward_scale * (a * veh + b * ped + g * bike + switch)

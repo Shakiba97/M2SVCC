@@ -29,7 +29,7 @@ from .safety.cbf import CBFParams, can_stop, cbf_filter
 from .upper.decision import UpperDecisionMixin
 from .upper.masking import PhaseTracker
 from .upper.option import Option
-from .upper.reward import upper_cost_terms
+from .upper.reward import new_delay_cost_terms, upper_cost_terms
 from .upper.signal_plan import GREEN, RED, YELLOW, char_code
 from .world_model.planner import WorldModelPlanner
 
@@ -68,6 +68,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             "sumo_overrides_other", "nonfinite_transitions", "red_credit_sum", "red_uncredited_sum",
             "shaping_sum")}
         self.stats["min_gap"] = np.inf
+        self._last_cost = (0.0, 0.0, 0.0)
         self.losses = {}
         self.violation_log = []
         self._prev_state_string = None
@@ -86,6 +87,15 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         self.stats["red_uncredited_sum"] += dist - credit
         return credit if self.cfg.red_distance_credit else 0.0
 
+    def _add_upper_cost(self, opt, cost):
+        """Add one step of the per-second upper cost terms (veh, ped, bike) to option opt."""
+        veh, ped, bike = cost
+        self._last_cost = (veh, ped, bike)
+        dt = self.cfg.dt
+        opt.veh_int += veh * dt
+        opt.ped_int += ped * dt
+        opt.bike_int += bike * dt
+
     def _zone(self, obs):
         """Indices of RL-controlled CAVs: within control_range before the line, or crossed (< L_exit)."""
         x = obs["x"]
@@ -95,7 +105,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         cfg, dt = self.cfg, self.cfg.dt
         self._network_state = network_state
         obs = env.observe()
-        ped_counts, ped_delays = env.pedestrian_stats(network_state)
+        ped_counts, ped_delays, ped_gained = env.pedestrian_stats(network_state)
         q, n_lane, d_lane, vlane = env.lane_stats(obs)
         bq, bn, bd = env.bike_stats(obs)
         zone = self._zone(obs)
@@ -156,6 +166,13 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             if terminal[vid]:
                 rewards[vid] += self._red_credit(vid)
             p["end"] = (odo, v_next, hl, g_next)
+
+        # Upper cost, "new": the delay gained in the step that just ended, charged to the option
+        # in force during it, before (2) can close that option.
+        if cfg.upper_delay_charge == "new" and self.option is not None:
+            lane_rate, bike_rate = env.new_delay_rates(obs)
+            self._add_upper_cost(self.option, new_delay_cost_terms(
+                lane_rate, [ped_gained[c] for c in self.plan.crossing_ids], bike_rate))
 
         # (2) option boundary: window-end targets, upper transition, new decision
         if self.option is None or self.option.done:
@@ -281,13 +298,12 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         self.tracker.advance(dt, opt.ptr >= opt.n_clear)
         opt.ptr += 1
 
-        # (7) upper cost accumulated over the option
-        veh, ped, bike = upper_cost_terms(n_lane, d_lane, [ped_counts[c] for c in self.plan.crossing_ids],
-                                          [ped_delays[c] for c in self.plan.crossing_ids], bn, bd)
-        self._last_cost = (veh, ped, bike)
-        opt.veh_int += veh * dt
-        opt.ped_int += ped * dt
-        opt.bike_int += bike * dt
+        # (7) upper cost accumulated over the option: all the delay built up so far, charged
+        # from now to the next step ("accumulated"; "new" was charged before (2))
+        if cfg.upper_delay_charge != "new":
+            crossings = self.plan.crossing_ids
+            self._add_upper_cost(opt, upper_cost_terms(n_lane, d_lane, [ped_counts[c] for c in crossings],
+                                                       [ped_delays[c] for c in crossings], bn, bd))
 
         # (8) B_model frame
         if self.model_buffer is not None:

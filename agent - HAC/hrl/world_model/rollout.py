@@ -35,6 +35,17 @@ class LaneState:
         return LaneState(self.x.clone(), self.v.clone(), self.length, self.vtype, self.valid, self.delay.clone())
 
 
+def delay_gain(cfg, v_new, bike):
+    """Delay a road user gains in one step that ends at speed v_new, as cfg.upper_delay counts
+    it: SUMO time loss dt (1 - v / v_ideal), v_ideal = v_max or bike_v_max; or SUMO waiting
+    time, dt while below 0.1 m/s."""
+    dt = cfg.dt
+    if cfg.upper_delay == "time_loss":
+        v_ideal = torch.where(bike, torch.full_like(v_new, cfg.bike_v_max), torch.full_like(v_new, cfg.v_max))
+        return dt * torch.clamp(1.0 - v_new / v_ideal, min=0.0)
+    return torch.where(v_new < 0.1, torch.full_like(v_new, dt), torch.zeros_like(v_new))
+
+
 class ResidualNet(nn.Module):
     N_FEATURES = 7
 
@@ -175,11 +186,11 @@ class LaneWorldModel(nn.Module):
         z = torch.where(st.valid, x_new + cum_l, torch.full_like(x_new, -BIG))
         x_new = torch.where(st.valid, torch.cummin(z, 1).values - cum_l, st.x)
         v_new = torch.where(st.valid, v_new, st.v)
-        if c.upper_delay == "time_loss":    # SUMO: dt (1 - v / v_ideal) each step, never reset
-            v_ideal = torch.where(bike, torch.full_like(v_new, c.bike_v_max), torch.full_like(v_new, c.v_max))
-            delay = st.delay + dt * torch.clamp(1.0 - v_new / v_ideal, min=0.0)
-        else:                               # SUMO waiting time: below 0.1 m/s, reset on moving
-            delay = torch.where(v_new < 0.1, st.delay + dt, torch.zeros_like(st.delay))
+        gain = delay_gain(c, v_new, bike)
+        if c.upper_delay == "time_loss":    # SUMO time loss: never reset
+            delay = st.delay + gain
+        else:                               # SUMO waiting time: reset on moving
+            delay = torch.where(v_new < 0.1, st.delay + gain, torch.zeros_like(st.delay))
         return LaneState(x_new, v_new, st.length, st.vtype, st.valid, delay)
 
     def red_distance(self, st, xs, vs, codes, T):
@@ -187,6 +198,15 @@ class LaneWorldModel(nn.Module):
         (xs, vs from rollout) -> [B, N]. The cap of lower/reward.py red_distance_credit."""
         red = torch.stack([self.red_regime(replace(st, x=xs[t], v=vs[t]), codes[t]) for t in range(T)])
         return ((xs[1:T + 1] - xs[:T]) * red.float()).sum(0)
+
+    def new_delay(self, st, xs, vs, T):
+        """Delay gained over the first T steps of a rollout of st (xs, vs from rollout) by the
+        road users before the line, per row -> [B]. A step counts while the road user is before
+        the line at its end, as SUMOEnv.new_delay_rates counts it (cfg.upper_delay_charge = "new")."""
+        bike = (st.vtype == TYPE_BIKE).unsqueeze(0)
+        before = st.valid.unsqueeze(0) & (xs[1:T + 1] < 0)
+        gain = delay_gain(self.cfg, vs[1:T + 1], bike.expand_as(before))
+        return torch.where(before, gain, torch.zeros_like(gain)).sum((0, 2))
 
     def rollout(self, st, codes, yield_active, yield_x, green_start, t0=0.0,
                 use_glosa=True, use_residual=True, forced=None):

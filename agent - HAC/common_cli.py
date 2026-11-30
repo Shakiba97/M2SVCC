@@ -22,7 +22,9 @@ def parser(description):
 
 def seed_agents(seed):
     """Seed the agents' random numbers: Python's random, NumPy's global generator and torch.
-    SUMO and the demand have their own seeds (hrl/runner.py), so this changes no traffic."""
+    SUMO and the demand have their own seeds (hrl/runner.py), so this changes no traffic.
+    The repo's route generator reseeds Python's random with the traffic seed every episode, so
+    the HAC code draws its own random numbers from NumPy and torch only."""
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)

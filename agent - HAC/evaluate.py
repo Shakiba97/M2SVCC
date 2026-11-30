@@ -43,10 +43,14 @@ def main():
     load_checkpoint(ck, lower, upper, wm, scenario=plan.scenario.name)
     out_dir = os.path.join(run_dir, args.out or ("eval_lookahead" if cfg.upper_lookahead else "eval"))
     rows = []
+    # Each evaluation's SUMO files (runs/<run>/sim/<label>: routes, tripinfo, queues, SSM) get
+    # their own name, so the files behind every results file are kept (e.g. to recount the
+    # conflicts from the SSM file) and evaluations of one run can go in parallel.
+    tag = os.path.basename(out_dir)
     if args.demand == "sampled":
         for i in range(args.n_demands):
             seed, d = eval_demand(cfg, i)
-            s = run_episode(cfg, run_dir, f"eval_{seed}", seed, d.info["ped_gamma"], lower=lower, upper=upper,
+            s = run_episode(cfg, run_dir, f"{tag}_sampled_{seed}", seed, d.info["ped_gamma"], lower=lower, upper=upper,
                             world_model=wm, training=False, results_dir=os.path.join(out_dir, "sampled"),
                             bike_gamma=d.info["bike_gamma"], demand=d)
             rows.append(s)
@@ -57,7 +61,8 @@ def main():
     for bike in ([] if args.demand == "sampled" else (args.bike or [None])):
         for ped in args.ped:
             for seed in args.seeds:
-                s = run_episode(cfg, run_dir, f"eval_{seed}", seed, ped, lower=lower, upper=upper, world_model=wm,
+                label = f"{tag}_{PED_LABEL.get(ped, ped)}_{BIKE_LABEL.get(bike, bike) if bike else 'defaultBike'}_{seed}"
+                s = run_episode(cfg, run_dir, label, seed, ped, lower=lower, upper=upper, world_model=wm,
                                 training=False, results_dir=out_dir, bike_gamma=bike)
                 rows.append(s)
                 print(f"{PED_LABEL.get(ped, ped)} {BIKE_LABEL.get(s['bike_gamma'], s['bike_gamma'])} seed {seed}: "
