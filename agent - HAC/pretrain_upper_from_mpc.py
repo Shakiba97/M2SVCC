@@ -61,6 +61,11 @@ def main():
     diff = {k: (rec.get(k), getattr(cfg, k)) for k in REWARD_FIELDS if rec.get(k) != getattr(cfg, k)}
     if diff:
         print(f"WARNING: recorded with different reward settings (recorded, now): {diff}")
+    # Files from before these options: random CAVs, the MPC's extension on (record_mpc_upper.py).
+    recording = {"cav_driving": data.get("cav_driving", "random"),
+                 "mpc_ped_extension": data.get("mpc_ped_extension", True), "epsilon": data.get("epsilon")}
+    print(f"recorded with CAVs driven by {recording['cav_driving']}, MPC pedestrian extension "
+          f"{'on' if recording['mpc_ped_extension'] else 'off'}, epsilon {recording['epsilon']}")
 
     plan, _, upper, _ = build_agents(cfg)
     scenario = plan.scenario.name
@@ -122,7 +127,7 @@ def main():
               "held_out_agreement": bc_step(upper, *held, 0.0)[1] if held else None,
               "mpc_hold_rate": hold_rate, "alpha": cfg.upper_init_alpha}
     torch.save({"upper": upper.state_dict(), "rows": cols, "config": cfg.to_dict(), "demos": demos, "bc": bc,
-                "scenario": scenario}, out)
+                "scenario": scenario, "recording": recording}, out)
     print(f"saved {out}: train agreement {bc['train_agreement']:.1%}"
           + (f", held-out {bc['held_out_agreement']:.1%}" if held else "")
           + f" (always holding would agree {hold_rate:.0%}), alpha {cfg.upper_init_alpha}")

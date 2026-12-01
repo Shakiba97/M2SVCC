@@ -134,8 +134,10 @@ The lower level is unchanged: random warm-up, then normal training.
 
 ```bash
 # 1. Record: the MPC (slower-scale problem only) picks every phase; HAC writes the transitions.
+#    SUMO drives the CAVs like the human-driven cars (--cav-driving random: the random lower level).
 #    Needs GAMS: install gamsapi (matching /opt/gams) into this env first.
-$PY record_mpc_upper.py --run-name phase1 --episodes 6
+#    54 episodes: every (car, pedestrian, cyclist) level combination twice (27 cover each once).
+$PY record_mpc_upper.py --run-name phase1 --episodes 54
 # 2. Pre-train: clone the MPC's phases (actor), then fit the critic with the actor frozen.
 $PY pretrain_upper_from_mpc.py --run-name phase1
 # 3. Train on top of it.
@@ -148,6 +150,37 @@ With `--init-upper`, the 5 random-phase episodes are skipped, α starts at `uppe
 `upper_actor_freeze_episodes` (3), and the recorded MPC transitions are put in `B_upper` at
 the start (`upper_init_preload`). Step 2 prints how often the cloned policy picks the MPC's
 phase on a held-out episode, next to how often simply holding the current phase would.
+
+The teacher also asks the MPC when the intersection has no vehicles (the start and end of an
+episode). The slower-scale models used to divide `f_dist` and `f_delay` by
+`sum(i, sum(j, vehicle_indi(i,j)))`, which GAMS evaluates as 1 when there is any vehicle and 0
+when there is none (not the number of vehicles): a division by 1, or by 0 for an empty
+intersection. The division is removed, so an empty intersection solves (by the pedestrian and
+cyclist terms and the phase-change cost) and, with vehicles, the plan and objective are the same
+as before (checked on 111 re-solves, Concurrent and Exclusive). The repo's MPC (`main.py`) still skips those moments and keeps the current
+phase. A teacher decision falls back to holding the current phase only when a solve fails or
+the MPC picks a phase the mask does not allow.
+
+**CAVs during recording** (`--cav-driving`, saved in the demonstrations file). By default
+(`sumo`) no CAV is controlled: SUMO drives them with the car following of the human-driven cars
+(they share the vType `cars`), so the recorded traffic, delays and rewards are those of ordinary
+driving rather than of random accelerations, and the lower level and world model are not used.
+`random` lets the untrained lower level drive them through the CBF filter, as at the start of
+training; files recorded before this option were made that way. A file is only appended to with
+the same options.
+
+**Pedestrian minimum green during recording.** HAC's mask holds a phase for G_p counted from
+the start of its walk (item 12 below), and the teacher is only asked once the mask allows a
+change. The MPC has its own rule, which starts counting at the solve where it plans "hold one
+more step, then change", however long the phase has already run, so on top of HAC's mask it
+would hold the phase again (5 s for one pedestrian on a 20 m Concurrent crossing). The teacher
+resets the MPC's `extension_steps` before every solve, so the MPC chooses under HAC's rule only,
+the rule the agent itself always has. `--mpc-ped-extension` keeps the MPC's rule; files
+recorded before this option had it. The episode line reports how many holding extensions the
+MPC set. In practice it rarely matters: once the mask lets the teacher be asked, the MPC mostly
+plans to change at once, which sets no extension. In a 900 s Concurrent permitted-right test
+(SUMO-driven CAVs) the MPC set one in 67 solves, and the recording was identical with and
+without its rule; the MPC driving alone set 25 in 900 s.
 
 ## Where each part of the methodology lives
 
@@ -275,8 +308,12 @@ These are implementation choices; each is a config flag or a single place in the
       from the pedestrians waiting then, and holds from that solve however long the phase has run.
     Example, 1 pedestrian at c1 in Exclusive (G_p = 34.4 s): HAC 15 s walk + 20 s all-red =
     35 s, MPC 5 s + 20 s = 25 s. With 4 pedestrians at c2 in Concurrent (G_p = 24.6 s): HAC
-    15 + 10 = 25 s, MPC 10 + 10 = 20 s. On this network the Concurrent MPC holds a phase for
-    pedestrians only when 17 or more wait at one crossing.
+    15 + 10 = 25 s, MPC 10 + 10 = 20 s. On this network one pedestrian at a Concurrent side
+    crossing already gives an extension of 3 (permitted- and protected-right; one step held
+    beyond the MPC's plan), and 17 to 21 at one crossing (depending on its length) give 4. With
+    a 5 s head start (LPI, delayed-turn) it takes 17 to 21 to reach 3. Checked in GAMS:
+    re-solving the same states with an extension of 3 turned 17 of 17 "change now" plans into
+    holds, with 2 none.
 13. **Cyclists.** r_bike = Σ_n q_n w_n over the bike lanes, weighted by γ (`gamma_bike`). In
     the world model cyclists are their own road-user type (`TYPE_BIKE`) on the bike-lane rows
     and in car lanes, with the repo's cyclist model (M2SVCC Eq. 1–2, the

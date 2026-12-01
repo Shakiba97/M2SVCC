@@ -36,14 +36,18 @@ from .world_model.planner import WorldModelPlanner
 
 class HACController(UpperDecisionMixin, WorldModelPlanner):
     def __init__(self, cfg, plan, lower, upper, world_model, training=True, episode=0, model_buffer=None,
-                 teacher=None, record_upper=False):
+                 teacher=None, record_upper=False, drive_cavs=True):
         self.cfg, self.plan = cfg, plan
         self.lower, self.upper, self.wm = lower, upper, world_model
         self.training, self.episode = training, episode
         self.model_buffer = model_buffer
         # teacher: picks the phase instead of the upper SAC (upper/mpc_teacher.py).
         # record_upper: keep every upper transition in demo_rows (with how its phase was chosen).
+        # drive_cavs False: no CAV is controlled; SUMO drives them with the car following of the
+        # human-driven cars (the same vType), and steps (1)-(5) have nobody to act on
+        # (record_mpc_upper.py --cav-driving sumo).
         self.teacher = teacher
+        self.drive_cavs = drive_cavs
         self.demo_rows = [] if record_upper else None
         self._choice = (-1, "policy")
         self._network_state = None
@@ -97,7 +101,10 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         opt.bike_int += bike * dt
 
     def _zone(self, obs):
-        """Indices of RL-controlled CAVs: within control_range before the line, or crossed (< L_exit)."""
+        """Indices of RL-controlled CAVs: within control_range before the line, or crossed (< L_exit).
+        Empty when SUMO drives the CAVs (drive_cavs False)."""
+        if not self.drive_cavs:
+            return []
         x = obs["x"]
         return [i for i in range(len(obs["ids"])) if obs["is_cav"][i] and (x[i] >= 0 or -x[i] <= self.cfg.control_range)]
 

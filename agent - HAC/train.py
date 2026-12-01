@@ -81,9 +81,11 @@ def main():
             upper.load_state_dict(init["upper"])
             agree = init.get("bc", {}).get("held_out_agreement")
             agree = f"{agree:.0%}" if agree is not None else "n/a"
+            rec = init.get("recording", {"cav_driving": "random", "mpc_ped_extension": True})
             print(f"MPC warm start: upper SAC from {cfg.upper_init} (held-out agreement with the MPC {agree}, "
-                  f"alpha {float(upper.alpha.detach()):.3g}); no random-phase episodes, "
-                  f"actor frozen for the first {cfg.upper_actor_freeze_episodes} episodes")
+                  f"alpha {float(upper.alpha.detach()):.3g}; recorded with CAVs driven by {rec['cav_driving']}, "
+                  f"MPC pedestrian extension {'on' if rec['mpc_ped_extension'] else 'off'}); no random-phase "
+                  f"episodes, actor frozen for the first {cfg.upper_actor_freeze_episodes} episodes")
     ### adding MPC transitions to buffer (in both new and resumed runs(replay buffer is empty at resumed at first so mpc helps))
     if cfg.upper_init and cfg.upper_init_preload:
         if os.path.exists(cfg.upper_init):

@@ -119,6 +119,12 @@ Yellow, all-red, flashing don't-walk and LPI times follow from `ped_phasing` and
   `.sumocfg`'s `network_model/single_intersection.rou.xml`, and solves its GAMS models in its
   own temporary folder (`MpcAgent.work_dir`, deleted by `MpcAgent.close()` at the end; a run
   that fails keeps it, with GAMS's listing files).
+- The slower-scale GAMS models (`agent/gams_models/unified_four_legs_three_lanes_slower_Bikes_*.gms`)
+  no longer divide `f_dist` and `f_delay` by `sum(i, sum(j, vehicle_indi(i,j)))`. GAMS evaluates
+  that sum over a set as 1 when there is any vehicle and 0 when there is none, so it divided by 1
+  (`f_dist` and `f_delay` are totals over the vehicles, not averages) or, for an empty
+  intersection, by 0. Without it the results with vehicles are the same. `main.py` still does not solve
+  without vehicles (it keeps the current phase); the HAC's MPC teacher does.
 - "number of times each phase happened" in the results is the phase's total seconds divided
   by 5 (seconds in 5 s steps), not a count of how often the phase started.
 

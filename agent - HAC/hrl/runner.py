@@ -119,14 +119,15 @@ def _demand_tag(demand):
 def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None, world_model=None,
                 training=False, episode=0, model_buffer=None, program="hrl", results_dir=None,
                 max_extra_seconds=1800, printer=print, teacher_factory=None, record_upper=False,
-                bike_gamma=None, demand=None):
+                bike_gamma=None, demand=None, drive_cavs=True):
     """demand: a hrl/env/demand.py Demand replacing the repo generator's traffic (ped_gamma and
     bike_gamma then only label the results file; pass the demand's repo-equivalent rates).
     program: "hrl" (the HAC), "actuated" (the repo's actuated program, Concurrent only) or
     "cyclic" (the fixed-time Stage 0 baseline, hrl/env/baseline.py).
     teacher_factory(paras, env), called once SUMO runs, returns an upper-level teacher that
     picks the phases (record_mpc_upper.py). record_upper returns the upper transitions in
-    stats["upper_rows"]."""
+    stats["upper_rows"]. drive_cavs False leaves the CAVs to SUMO's car following, like the
+    human-driven cars (record_mpc_upper.py --cav-driving sumo)."""
     from .env.baseline import CyclicBaseline
     paras = make_paras(cfg, seed, ped_gamma, bike_gamma)
     env = HRLIntersection(paras, cfg, run_dir, label, demand=demand)
@@ -136,7 +137,8 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
     if program == "hrl":
         teacher = teacher_factory(paras, env) if teacher_factory is not None else None
         ctrl = HACController(cfg, env.plan, lower, upper, world_model, training=training, episode=episode,
-                             model_buffer=model_buffer, teacher=teacher, record_upper=record_upper)
+                             model_buffer=model_buffer, teacher=teacher, record_upper=record_upper,
+                             drive_cavs=drive_cavs)
     if model_buffer is not None:
         model_buffer.start_episode()
     max_steps = int((cfg.simulation_duration + max_extra_seconds) / cfg.dt)

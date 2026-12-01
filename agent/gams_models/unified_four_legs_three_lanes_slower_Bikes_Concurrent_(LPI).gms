@@ -117,9 +117,14 @@ you can add pedestrian delay too if this enough did not work
 $offtext
 cost..                                                                           f =e= Wv*[f_throughput + f_dist/100 + f_transit*5 + f_delay/50] + Wb*[5*f_bike_throughput] + Wp*[5*f_ped_throughput];
 cost_throughput..                                                                f_throughput =e= sum(vehicle_indi(i,j), sum(k, (1-g(i,j,k))));
-cost_distance..                                                                  f_dist =e= -sum(vehicle_indi(i,j), sum(k, (s(i,j,k) - s_init(i,j))*gamma(k))) / sum(i, sum(j, vehicle_indi(i,j)));
+* f_dist and f_delay used to be divided by sum(i, sum(j, vehicle_indi(i,j))). GAMS evaluates that
+* sum over a set as 1 when the set has any member and 0 when it is empty (not the number of
+* vehicles), so the division was by 1 whenever there was a vehicle (f_dist and f_delay are totals
+* over the vehicles) and by 0 for an empty intersection. It is removed: the same values with
+* vehicles, 0 without (main.py still skips the solve without vehicles; the HAC's MPC teacher does not).
+cost_distance..                                                                  f_dist =e= -sum(vehicle_indi(i,j), sum(k, (s(i,j,k) - s_init(i,j))*gamma(k)));
 cost_transition..                                                                f_transit =e= sum(l, sum(k, p_c(l,k)));
-cost_delay..                                                                     f_delay =e= sum(vehicle_indi(i,j),  sum(k, wt_init(i,j)*(1-g(i,j,'7'))*gamma(k))) / (sum(i, sum(j, vehicle_indi(i,j))));
+cost_delay..                                                                     f_delay =e= sum(vehicle_indi(i,j),  sum(k, wt_init(i,j)*(1-g(i,j,'7'))*gamma(k)));
 cost_ped_throughput..                                                            f_ped_throughput =e= -sum(k, sum(m, q(m,k)*ped_Demand(m,k)));
 cost_bike_throughput..                                                           f_bike_throughput =e= -sum(k, sum(n, x(n,k)*bike_Demand(n,k)));
 
