@@ -6,8 +6,8 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hac_config import HACConfig  # noqa: E402
-from hrl.upper.signal_plan import GREEN, RED  # noqa: E402
-from hrl.world_model.rollout import BIG, TYPE_CAV, TYPE_HDV, LaneState, LaneWorldModel  # noqa: E402
+from hrl.upper.signal_plan import GREEN, RED, YELLOW  # noqa: E402
+from hrl.world_model.rollout import BIG, STOP_HOLD, TYPE_CAV, TYPE_HDV, LaneState, LaneWorldModel  # noqa: E402
 
 
 def make_lane(xs, vs, types):
@@ -50,6 +50,59 @@ def test_glosa_coasts_on_red():
     assert vs[30, 0, 0] > vs2[30, 0, 0] + 1.0, "GLOSA reference should arrive moving instead of stopping"
 
 
+def test_backstop_holds_on_red():
+    """The stop-line backstop stops a road user just short of the line and keeps it there until
+    green (it used to put it on the line at its speed, which counted as crossed next step)."""
+    cfg = HACConfig()
+    wm = LaneWorldModel(cfg)
+    no_yield = torch.full((1, 1), BIG)
+    # GLOSA reference too close and too fast to arrive with green: 30 m out at 13 m/s, green in 8 s.
+    st = make_lane([-30.0], [13.0], [TYPE_CAV])
+    T = 16
+    codes = torch.tensor([RED] * T + [GREEN] * 10).view(-1, 1, 1)
+    ya = torch.zeros(codes.shape, dtype=torch.bool)
+    with torch.no_grad():
+        xs, vs, _ = wm.rollout(st, codes, ya, no_yield, torch.full((1, 1), T * cfg.dt), use_glosa=True)
+    assert xs[:T + 1].max().item() < 0, f"GLOSA reference reached the line on red: {xs[:T + 1].max():.3f}"
+    assert xs[-1, 0, 0].item() > 0, "the reference should cross once green starts"
+    # An HDV that cannot stop in time is held as well, not let through after one step.
+    st = make_lane([-3.0], [10.0], [TYPE_HDV])
+    codes = torch.full((6, 1, 1), RED)
+    with torch.no_grad():
+        xs, vs, _ = wm.rollout(st, codes, torch.zeros(codes.shape, dtype=torch.bool), no_yield, no_yield,
+                               use_glosa=False)
+    assert torch.allclose(xs[1:, 0, 0], torch.full((6,), -STOP_HOLD)) and vs[1:].abs().max().item() == 0.0
+    print(f"backstop: GLOSA reference and a late HDV both held {STOP_HOLD} m before the line until green")
+
+
+def test_yellow_decided_once():
+    """The yellow decision is kept, as safety/cbf.py red_activation keeps it for the CAVs."""
+    cfg = HACConfig()
+    wm = LaneWorldModel(cfg)
+    no_yield = torch.full((1, 1), BIG)
+    # 20 m out at 13 m/s when the yellow starts: it can stop (19.3 m needed), so it is held. GLOSA
+    # brakes gently and comes too close to stop mid-yellow; it must stay held, not be let through.
+    st = make_lane([-20.0], [13.0], [TYPE_CAV])
+    T = 20
+    codes = torch.tensor([YELLOW] * 6 + [RED] * (T - 6) + [GREEN] * 10).view(-1, 1, 1)
+    with torch.no_grad():
+        xs, vs, _ = wm.rollout(st, codes, torch.zeros(codes.shape, dtype=torch.bool), no_yield,
+                               torch.full((1, 1), T * cfg.dt), use_glosa=True)
+        cap = wm.red_distance(st, xs, vs, codes, T)
+    assert xs[:T + 1].max().item() < 0, f"reference drove through its yellow: {xs[:T + 1].max():.2f}"
+    assert xs[-1, 0, 0].item() > 0, "the reference should cross once green starts"
+    assert abs(cap.item() - (xs[T, 0, 0] - xs[0, 0, 0]).item()) < 1e-4, "red_distance should count every held step"
+    # 8 m out at 13 m/s when the yellow starts: it cannot stop, so it is committed and goes on
+    # through the red that follows (before, red stopped it dead at the line).
+    st = make_lane([-8.0], [13.0], [TYPE_HDV])
+    codes = torch.tensor([YELLOW] + [RED] * 5).view(-1, 1, 1)
+    with torch.no_grad():
+        xs, vs, _ = wm.rollout(st, codes, torch.zeros(codes.shape, dtype=torch.bool), no_yield, no_yield,
+                               use_glosa=False)
+    assert xs[-1, 0, 0].item() > 0 and vs.min().item() > 10.0, "a committed road user should drive on"
+    print(f"yellow: held from 20 m at 13 m/s (red meters {cap.item():.1f}); committed from 8 m drives on")
+
+
 def test_gradients_reach_residuals():
     cfg = HACConfig()
     wm = LaneWorldModel(cfg)
@@ -87,6 +140,8 @@ def test_residual_sees_regime():
 if __name__ == "__main__":
     test_red_then_green_discharge()
     test_glosa_coasts_on_red()
+    test_backstop_holds_on_red()
+    test_yellow_decided_once()
     test_gradients_reach_residuals()
     test_residual_sees_regime()
     print("all world-model tests passed")

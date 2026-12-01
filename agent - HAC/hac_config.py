@@ -91,8 +91,10 @@ class HACConfig:
 
     # ------------------------------------------------------- vehicle limits (Sec. 5)
     a_max: float = 3.0                       # SUMO vType accel
-    a_min: float = -4.5                      # = -b_max
-    b_max: float = 4.5
+    # Braking limit of the CAVs, as the MPC's faster-scale model (a.lo = -5 in the GAMS) and
+    # paras["min_acc"]["Car"] = -5 in configs/set_parameters.py, which is also the cars vType decel.
+    a_min: float = -5.0                      # = -b_max
+    b_max: float = 5.0
     v_max: float = 13.0                      # speed limit / vType maxSpeed
     control_range: float = 200.0             # repo communication_range [m]
     L_exit: float = 30.0                     # lower episode ends this far past the stop line [m]
@@ -107,14 +109,15 @@ class HACConfig:
     lower_action_range: str = "asymmetric"
 
     # ------------------------------------------------------------- CBF (Sec. 5)
-    # TUNE (0 < gamma_c <= 1). tests/test_cbf.py: with leaders braking at b_max the headway
-    # barrier alone keeps gap >= d_0 at gamma_c = 0.2 but not at 0.5 (1.81 m) or 1.0 (collision).
+    # TUNE (0 < gamma_c <= 1). tests/test_cbf.py: with leaders braking at up to b_max the headway
+    # barrier alone keeps gap >= d_0 at gamma_c = 0.2 and 0.5 but not at 1.0 (collision); with the
+    # h_stop backstop 1.0 still ends at 1.95 m (README Decision 2).
     gamma_c: float = 0.5
     d_s: float = 0.5                         # standstill margin of h_red [m]
     tau_h: float = 1.0                       # safe time headway [s] (repo tau_cf)
     d_0: float = 2.0                         # bumper-to-bumper jam gap [m] (SUMO minGap)
     red_linear_approx: bool = False          # use a_red ≈ c0/c1 instead of the exact root
-    use_stop_backstop: bool = True           # add h_stop (Sec. 5.2); needed for gap >= d_0 at gamma_c = 0.5
+    use_stop_backstop: bool = True           # add h_stop (Sec. 5.2); it covers the leader's one-step lag
     a_lead_conservative: bool = False        # use a_lead = -b_max instead of a_lead_prev
 
     # ---------------------------------------------------- world model (Sec. 4)

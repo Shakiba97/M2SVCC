@@ -245,11 +245,17 @@ These are implementation choices; each is a config flag or a single place in the
    max(0, τ_win − 5 s) and `tau_win` (divided by the longest option of the set-up) already
    carries it. `g_lane` is the ego link's actual right-of-way now, which is what gates `m_t`.
    `S_lower` has 11 + (number of phases) entries: 20 for Exclusive, 19 for Concurrent.
-2. **CBF γ_c and the h_stop backstop.** The methodology does not give γ_c. `tests/test_cbf.py`
-   shows that with leaders braking at b_max the headway barrier alone keeps gap ≥ d_0 at
-   γ_c = 0.2 but not at 0.5 (1.81 m) or 1.0 (collision). Defaults: `gamma_c = 0.5` with the
-   optional h_stop backstop on (`use_stop_backstop`), which keeps gap ≥ d_0 in that test.
-   The red barrier reproduces Sec. 5.2: d_s = 0 overshoots by 0.14 m, d_s = 0.5 stops 0.36 m short.
+2. **CBF γ_c, the h_stop backstop and b_max.** The methodology does not give γ_c.
+   `tests/test_cbf.py` (leaders braking at up to b_max from 13 m/s): the headway barrier alone
+   keeps gap ≥ d_0 at γ_c = 0.2 and 0.5 but not at 1.0 (collision), and with the h_stop backstop
+   γ_c = 1.0 still ends at 1.95 m. Defaults: `gamma_c = 0.5` with the backstop on
+   (`use_stop_backstop`); with the earlier b_max = 4.5 the headway barrier alone fell to 1.81 m at
+   0.5. b_max = 5 m/s² (`a_min = -5`, since 1 Dec 2026) for the CAV and for the leader in h_stop,
+   as the MPC's faster-scale model (a ≥ −5), `paras["min_acc"]["Car"]` and the cars vType decel.
+   The red barrier reproduces Sec. 5.2: d_s = 0 overshoots by 0.156 m (= b_max dt²/8, from the
+   step in which a car slower than b_max dt = 2.5 m/s stops), d_s = 0.5 stops 0.34 m short.
+   Lower checkpoints trained with b_max = 4.5 now map their brake side to [−5, 0); evaluate them
+   with `--set b_max=4.5 --set a_min=-4.5`.
 3. **Gaps are bumper-to-bumper** everywhere (CBF, IDM, S_lower Δs); d_0 = 2 m (SUMO minGap).
    The target cap `s_lead − L_lead − d_0 − τ_h v` is the same quantity.
 4. **A CAV's leader is the nearest vehicle ahead on its own path** (its lane, then the internal
@@ -288,7 +294,14 @@ These are implementation choices; each is a config flag or a single place in the
    demonstrations made before Departure 6 do not load.
 8. **CAV reference controller.** While GLOSA is active it handles the stop line, so its IDM
    term follows real leaders only (otherwise IDM's virtual stopped vehicle makes the reference
-   brake to a stop, and GLOSA has no effect). A hard stop-line hold stays as a backstop.
+   brake to a stop, and GLOSA has no effect). A hard stop-line hold stays as a backstop: in
+   red_regime a road user is held 1 cm short of the line (`STOP_HOLD`) and stands there until
+   green. Every yellow is decided once, as `safety/cbf.py` `red_activation` decides it for the
+   CAVs (Sec. 5.2): a road user that can stop when its yellow starts stays in red_regime until
+   green, even if it comes too close to stop later (GLOSA brakes gently); one that cannot is
+   let through, also into the red. Without this, a reference 20 m out at 13 m/s at a yellow
+   onset crept too close, was let through, and drove on through the red: its s_ref came out
+   69 m past the line.
 9. **Signals are applied before control each step**, so the CBF sees the signal in force
    during the step it controls.
 10. **Episode bookkeeping.** Lower transitions open at the end of the simulation are dropped
@@ -342,6 +355,23 @@ These are implementation choices; each is a config flag or a single place in the
 16. **Stage 0 baseline.** The Exclusive network has no actuated program, so Stage 0 runs a
     fixed-time cycle there (phases 0, 1, …, 8 with the add.xml green durations and the
     set-up's clearances). Concurrent set-ups use the repo's actuated program, as before.
+17. **h_red activation is decided once per yellow** (`red_activation` in `safety/cbf.py`, Sec. 5.2).
+    A CAV that cannot stop at a yellow step (h_red < 0) is committed and let through, unless the
+    red barrier already holds it. The barrier keeps d_stop ≥ 0, not h_red ≥ 0 (d_s absorbs the
+    discretisation), so a CAV it brings to rest can stand within d_s of the line with h_red < 0;
+    re-testing it every yellow step, as before 1 Dec 2026, committed such a CAV and released it
+    into the red, uncounted by `red_light_violations`. `committed` and the held set are cleared
+    once the CAV crosses or its light is green. `tests/test_cbf.py` checks both cases.
+18. **CBF counters separate safety events from other clips** (since 1 Dec 2026).
+    `cbf_intervention_rate` counts only steps where a barrier (h_red, h_green, h_stop) slowed the
+    CAV below a_raw; `cbf_interventions_{red,green,stop}` split them by barrier. Clips by the speed
+    limit (`cbf_speed_clips`) and raises by the no-reversing bound (`cbf_raise_rate`: mostly a
+    stopped CAV asked to brake) are counted apart. Before, all three were one rate, about 70% in
+    smoke runs. `cbf_infeasible_{red,green,stop}` count the steps where that barrier alone has no
+    acceleration ≥ the lower bound; h_green after a close cut-in, and a CAV standing within d_s of a
+    red line, are infeasible without any collision risk, so `cbf_infeasible_stop` is the one that
+    marks a near-miss. Only the logging changed: a* and the rewards are as before. A run resumed
+    from an older `train_log.csv` keeps its old columns.
 
 ## Departures from the methodology
 
@@ -354,7 +384,7 @@ These are implementation choices; each is a config flag or a single place in the
    longer load.
 2. **Lower action range [a_min, a_max] instead of [−a_max, a_max] (Sec. 3.4).** With
    `a_raw = tanh(·) · a_max` the policy cannot ask for braking harder than −3 m/s², while the
-   CBF brakes to −b_max = −4.5. Every correction below −3 (e.g. a yellow onset 16.5–24 m from the
+   CBF brakes to −b_max = −5. Every correction below −3 (e.g. a yellow onset 14.9–19.4 m from the
    line at 12 m/s, or a hard-braking leader) was then charged to the policy through w_s and to
    the upper level through λ_cbf Σ corr² (when λ_cbf > 0, Departure 4), although no action could
    have avoided it. The default

@@ -155,7 +155,8 @@ class WorldModelPlanner:
     def compute_targets(self, obs, ped_counts, ped_delays, k1, sched1, n_clear1, zone):
         """For every zone CAV before the stop line: s_ref, its predicted position at option end,
         and red_cap, the meters the reference drives in the option without right-of-way (in
-        red_regime: red, or yellow while it can still stop; lower/reward.py red_distance_credit)."""
+        red_regime: red, or a yellow it could stop for when it started; lower/reward.py
+        red_distance_credit)."""
         targets, red_caps = {}, {}
         cav_before = [i for i in zone if obs["x"][i] < 0]
         if not cav_before:

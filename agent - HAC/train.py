@@ -25,7 +25,9 @@ LOG_FIELDS = ["episode", "seed", "ped_gamma", "bike_gamma", "sim_steps", "wall_s
               "ped_time_loss", "bike_time_loss", "bike_waiting_time", "queue_m", "bike_queue_m", "rt_conflicts",
               "bike_veh_conflicts", "veh_veh_conflicts", "fuel_cav_mg", "r_lower_sum", "r_upper_sum",
               "upper_decisions", "phase_changes", "masked_decisions", "lower_steps", "cbf_intervention_rate",
-              "cbf_infeasible", "red_infeasible", "red_light_violations", "sumo_overrides", "min_gap", "gap_below_d0_new_leader",
+              "cbf_infeasible", "red_infeasible", "cbf_raise_rate", "cbf_speed_clips", "cbf_interventions_red",
+              "cbf_interventions_green", "cbf_interventions_stop", "cbf_infeasible_red", "cbf_infeasible_green",
+              "cbf_infeasible_stop", "red_light_violations", "sumo_overrides", "min_gap", "gap_below_d0_new_leader",
               "gap_below_d0_same_leader", "sumo_overrides_stopline", "sumo_overrides_junction", "sumo_overrides_other",
               "collisions", "teleports", "mean_goal_shortfall", "lower_q_loss", "lower_alpha", "upper_q_loss",
               "upper_alpha", "wm_loss", "lower_buffer", "upper_buffer", "leader_junction_foes", "leader_bad_gaps",
@@ -104,8 +106,14 @@ def main():
     ### open the log
     log_path = os.path.join(run_dir, "train_log.csv")
     new_log = not os.path.exists(log_path) or start == 0
+    fields = LOG_FIELDS
+    if not new_log:   # a resumed log keeps its own columns, so rows stay aligned with its header
+        with open(log_path, newline="") as f:
+            fields = next(csv.reader(f), None) or LOG_FIELDS
+        if fields != LOG_FIELDS:
+            print(f"{log_path}: resuming with its existing columns; columns added since are not logged")
     with open(log_path, "w" if new_log else "a", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=LOG_FIELDS, extrasaction="ignore")
+        writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         if new_log:
             writer.writeheader()
 

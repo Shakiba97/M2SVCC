@@ -16,10 +16,11 @@ from dataclasses import dataclass, replace
 import torch
 import torch.nn as nn
 
-from ..upper.signal_plan import RED, YELLOW
+from ..upper.signal_plan import GREEN, YELLOW
 
 TYPE_CAV, TYPE_HDV, TYPE_BIKE = 0, 1, 2
 BIG = 1e4
+STOP_HOLD = 0.01        # backstop: how far short of the stop line a road user is held on red [m]
 
 
 @dataclass
@@ -30,9 +31,14 @@ class LaneState:
     vtype: torch.Tensor    # [B, N] long
     valid: torch.Tensor    # [B, N] bool
     delay: torch.Tensor    # [B, N] delay as cfg.upper_delay: SUMO time loss, or waiting time
+    # Yellow decision, as safety/cbf.py red_activation keeps it for the CAVs (None: not decided
+    # yet, i.e. decided at the next step from the current state):
+    held: torch.Tensor = None        # [B, N] bool: in red_regime since its light was last green
+    committed: torch.Tensor = None   # [B, N] bool: could not stop at its yellow, let through
 
     def clone(self):
-        return LaneState(self.x.clone(), self.v.clone(), self.length, self.vtype, self.valid, self.delay.clone())
+        return LaneState(self.x.clone(), self.v.clone(), self.length, self.vtype, self.valid, self.delay.clone(),
+                         self.held, self.committed)
 
 
 def delay_gain(cfg, v_new, bike):
@@ -130,20 +136,39 @@ class LaneWorldModel(nn.Module):
             red.float(),
         ], dim=-1)
 
-    def red_regime(self, st, code):
-        """Lane red, or yellow and the road user can still stop (Sec. 4.2, 5.2)."""
+    def regime(self, st, code):
+        """(red, held, committed): red_regime this step and the yellow decision after it.
+
+        The activation rule of Sec. 5.2, decided once per yellow, as safety/cbf.py red_activation
+        applies it to the CAVs: a road user that cannot stop at a yellow step is committed (let
+        through) unless it is already held; one in red_regime is held until it crosses or its
+        light is green, even if it later comes too close to stop. red_regime is: before the line,
+        not green, not committed. With no decision yet (st.held None) this is: red, or yellow and
+        it can still stop.
+        """
         crossed = st.x >= 0
+        green = code == GREEN
         b = torch.where(st.vtype == TYPE_BIKE, torch.full_like(st.v, self.cfg.bike_b_max),
                         torch.full_like(st.v, self.cfg.b_max))
         can_stop = (-st.x) >= st.v ** 2 / (2 * b) + self.cfg.d_s
-        return (~crossed) & ((code == RED) | ((code == YELLOW) & can_stop))
+        reset = crossed | green
+        none = torch.zeros_like(st.valid)
+        held = (st.held if st.held is not None else none) & ~reset
+        committed = (st.committed if st.committed is not None else none) & ~reset
+        committed = committed | (~reset & (code == YELLOW) & ~can_stop & ~held)
+        red = ~crossed & ~green & ~committed
+        return red, held | red, committed
+
+    def red_regime(self, st, code):
+        """Lane red, or yellow it could stop for (Sec. 4.2, 5.2); see regime()."""
+        return self.regime(st, code)[0]
 
     # ------------------------------------------------------------ dynamics
     def step(self, st, code, yield_active, yield_x, green_start, t_now,
              use_glosa=True, use_residual=True, forced=None):
         c = self.cfg
         dt = c.dt
-        red = self.red_regime(st, code)
+        red, held, committed = self.regime(st, code)
         gap, v_l, has_l, virt = self._leaders(st, red, yield_active, yield_x)
         a_idm = self._idm(st.v, gap, v_l, has_l)
 
@@ -173,7 +198,15 @@ class LaneWorldModel(nn.Module):
         x_new = st.x + st.v * dt + 0.5 * a_eff * dt * dt
         v_new = torch.relu(st.v + a_eff * dt)
         v_new = torch.where(bike, torch.clamp(v_new, max=c.bike_v_max), v_new)
-        x_new = torch.where(red, torch.minimum(x_new, torch.zeros_like(x_new)), x_new)
+        # Stop-line backstop: in red_regime a road user never reaches the line. It is held
+        # STOP_HOLD short of it (or where it is, if already closer) and stands there; still
+        # before the line, it stays in red_regime the next step, so the hold lasts until green.
+        # (Holding it on the line at its speed let it count as crossed the next step and drive
+        # through on red.)
+        hold = torch.maximum(st.x, torch.full_like(st.x, -STOP_HOLD))
+        pinned = red & (x_new >= hold)
+        x_new = torch.where(pinned, hold, x_new)
+        v_new = torch.where(pinned, torch.zeros_like(v_new), v_new)
 
         if forced is not None:                              # teacher-forced road users (training)
             f_mask, f_x, f_v = forced
@@ -191,13 +224,17 @@ class LaneWorldModel(nn.Module):
             delay = st.delay + gain
         else:                               # SUMO waiting time: reset on moving
             delay = torch.where(v_new < 0.1, st.delay + gain, torch.zeros_like(st.delay))
-        return LaneState(x_new, v_new, st.length, st.vtype, st.valid, delay)
+        return LaneState(x_new, v_new, st.length, st.vtype, st.valid, delay, held, committed)
 
     def red_distance(self, st, xs, vs, codes, T):
         """Meters each road user moves in red_regime over the first T steps of a rollout of st
-        (xs, vs from rollout) -> [B, N]. The cap of lower/reward.py red_distance_credit."""
-        red = torch.stack([self.red_regime(replace(st, x=xs[t], v=vs[t]), codes[t]) for t in range(T)])
-        return ((xs[1:T + 1] - xs[:T]) * red.float()).sum(0)
+        (xs, vs from rollout) -> [B, N]. The cap of lower/reward.py red_distance_credit. The
+        yellow decision is replayed along the trajectory, as step() made it."""
+        held, committed, red = st.held, st.committed, []
+        for t in range(T):
+            r, held, committed = self.regime(replace(st, x=xs[t], v=vs[t], held=held, committed=committed), codes[t])
+            red.append(r)
+        return ((xs[1:T + 1] - xs[:T]) * torch.stack(red).float()).sum(0)
 
     def new_delay(self, st, xs, vs, T):
         """Delay gained over the first T steps of a rollout of st (xs, vs from rollout) by the

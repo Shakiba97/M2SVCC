@@ -25,13 +25,19 @@ import numpy as np
 
 from .lower.reward import goal_potential, lower_step_reward, red_distance_credit, window_goal_reward
 from .lower.state import lower_obs
-from .safety.cbf import CBFParams, can_stop, cbf_filter
+from .safety.cbf import B_SPEED, BOUND_NAMES, CBFParams, can_stop, cbf_filter, red_activation
 from .upper.decision import UpperDecisionMixin
 from .upper.masking import PhaseTracker
 from .upper.option import Option
 from .upper.reward import new_delay_cost_terms, upper_cost_terms
 from .upper.signal_plan import GREEN, RED, YELLOW, char_code
 from .world_model.planner import WorldModelPlanner
+
+
+# Per-barrier CBF counters (cbf.py BOUND_NAMES): safety interventions and infeasible steps by barrier,
+# plus downward clips by the speed limit and upward clips by lb (see cbf_filter's info).
+CBF_COUNTS = (tuple(f"cbf_interventions_{b}" for b in BOUND_NAMES[:B_SPEED])
+              + tuple(f"cbf_infeasible_{b}" for b in BOUND_NAMES[:B_SPEED]) + ("cbf_speed_clips", "cbf_raised"))
 
 
 class HACController(UpperDecisionMixin, WorldModelPlanner):
@@ -58,6 +64,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         self.option = None
         self.pending = {}            # vid -> data of the lower transition started last step
         self.committed = set()       # CAVs that could not stop at yellow onset (h_red inactive)
+        self.held = set()            # CAVs the red barrier has held since their light was last green
         self.weights = (cfg.alpha, cfg.beta, cfg.gamma_bike)
         if cfg.preference_conditioned and training:
             w = np.random.dirichlet([1.0, 1.0, 1.0])
@@ -70,7 +77,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             "goal_shortfall_sum", "goal_count", "masked_decisions", "gap_below_d0_new_leader",
             "gap_below_d0_same_leader", "sumo_overrides_stopline", "sumo_overrides_junction",
             "sumo_overrides_other", "nonfinite_transitions", "red_credit_sum", "red_uncredited_sum",
-            "shaping_sum")}
+            "shaping_sum") + CBF_COUNTS}
         self.stats["min_gap"] = np.inf
         self._last_cost = (0.0, 0.0, 0.0)
         self.losses = {}
@@ -224,14 +231,9 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         crossed = x >= 0
         d_stop = -x
         stoppable = can_stop(d_stop, v, self.cbf)
-        for m, vid in enumerate(zone_ids):
-            if crossed[m]:
-                self.committed.discard(vid)
-            elif code[m] == YELLOW and not stoppable[m]:
-                self.committed.add(vid)
-        committed = np.array([vid in self.committed for vid in zone_ids], bool)
+        committed, red_active = red_activation(zone_ids, crossed, code == GREEN, code == YELLOW, stoppable,
+                                               self.committed, self.held)
         gated = crossed | (code == GREEN) | ((code == YELLOW) & committed)
-        red_active = (~crossed) & ~committed & ((code == RED) | ((code == YELLOW) & stoppable))
         tau_win = (len(opt.schedule) - opt.ptr) * dt
         g_next = np.array([crossed[m] or self.plan.link_green_in_phase(opt.k, int(links[m])) for m in range(n)], float)
         u_goal = np.array([vid in opt.targets for vid in zone_ids], float)
@@ -272,6 +274,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         for vid in obs["exited"]:
             env.release(vid)
             self.committed.discard(vid)
+            self.held.discard(vid)
 
         # (5) act: lower SAC -> CBF-QP -> SUMO
         self.pending = {}
@@ -287,6 +290,11 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             self.stats["cbf_interventions"] += int(info["intervened"].sum())
             self.stats["cbf_infeasible"] += int(info["infeasible"].sum())
             self.stats["red_infeasible"] += int(info["red_infeasible"].sum())
+            for b, name in enumerate(BOUND_NAMES[:B_SPEED]):
+                self.stats[f"cbf_interventions_{name}"] += int((info["intervened"] & (info["binding"] == b)).sum())
+                self.stats[f"cbf_infeasible_{name}"] += int(info[f"infeasible_{name}"].sum())
+            self.stats["cbf_speed_clips"] += int(info["speed_clipped"].sum())
+            self.stats["cbf_raised"] += int(info["raised"].sum())
             for m, vid in enumerate(zone_ids):
                 i = zone[m]
                 self.pending[vid] = {"vec": vec[m], "a_raw": float(a_raw[m]), "a_star": float(a_star[m]),
@@ -330,7 +338,10 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         unless the CAV actually left the control zone)."""
         self.pending = {}
         s = dict(self.stats)
+        # Safety interventions only: a barrier slowed the CAV below a_raw. Speed-limit clips and
+        # raises (a stopped CAV asked to brake) are counted apart (cbf_speed_clips, cbf_raise_rate).
         s["cbf_intervention_rate"] = s["cbf_interventions"] / max(s["lower_steps"], 1)
+        s["cbf_raise_rate"] = s["cbf_raised"] / max(s["lower_steps"], 1)
         s["mean_goal_shortfall"] = s["goal_shortfall_sum"] / max(s["goal_count"], 1)
         s["collisions"] = env.stats["collisions"]
         s["teleports"] = env.stats["teleports"]

@@ -172,7 +172,8 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
     os.makedirs(results_dir, exist_ok=True)
     path = os.path.join(results_dir, results_name("hrl" if program == "hrl" else program, paras, cfg, demand))
     safety = {k: stats[k] for k in ("red_light_violations", "collisions", "teleports", "cbf_infeasible",
-                                    "cbf_intervention_rate", "min_gap", "gap_below_d0_new_leader",
+                                    "cbf_infeasible_red", "cbf_infeasible_green", "cbf_infeasible_stop",
+                                    "cbf_intervention_rate", "cbf_raise_rate", "min_gap", "gap_below_d0_new_leader",
                                     "gap_below_d0_same_leader") if k in stats}
     extra = {f"HAC {k}": v for k, v in safety.items()}
     extra["HAC signal set-up"] = env.scenario.name

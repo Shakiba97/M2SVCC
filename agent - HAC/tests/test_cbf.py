@@ -5,7 +5,7 @@ import sys
 import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from hrl.safety.cbf import CBFParams, cbf_filter, h_red  # noqa: E402
+from hrl.safety.cbf import BOUND_NAMES, CBFParams, can_stop, cbf_filter, h_red, red_activation  # noqa: E402
 
 
 def advance(x, v, a, dt):
@@ -75,6 +75,64 @@ def test_infeasible_applies_lower_bound():
     print("Infeasible red case: filter applies a_lower_bound and flags the event")
 
 
+def test_event_flags():
+    """Each kind of clip is counted under its own flag (the logged CBF counters)."""
+    p = CBFParams()
+    one = lambda x, dt=float: np.array([x], dtype=dt)  # noqa: E731
+
+    def flags(a_raw, v, d=np.inf, red=False, lead=False, gap=np.inf, vl=0.0):
+        _, info = cbf_filter(one(a_raw), one(v), one(d), one(red, bool), one(lead, bool), one(gap), one(vl),
+                             one(0.0), p)
+        return {k: (bool(x[0]) if x.dtype == bool else x[0]) for k, x in info.items()}
+
+    f = flags(-1.0, 0.0, d=5.0, red=True)          # stopped at a red light, asks to brake
+    assert f["raised"] and not f["intervened"] and not f["speed_clipped"] and f["correction"] == 0
+    f = flags(1.0, 13.0)                            # at the speed limit, asks to speed up
+    assert f["speed_clipped"] and not f["intervened"]
+    f = flags(3.0, 13.0, d=28.0, red=True)          # red light 28 m ahead at 13 m/s
+    assert f["intervened"] and BOUND_NAMES[f["binding"]] == "red"
+    f = flags(0.0, 13.0, lead=True, gap=8.0, vl=13.0)   # cut-in 8 m ahead at the same speed
+    assert f["infeasible"] and f["infeasible_green"] and not f["infeasible_stop"]
+    f = flags(0.0, 0.0, d=0.43, red=True)           # stopped within d_s of a red line
+    assert f["infeasible_red"] and not f["intervened"] and not f["raised"]
+    print("Event flags: raises, speed-limit clips, interventions and infeasibility counted apart")
+
+
+def yellow_onset_run(d0, v0, p, a_raw=None, n_yellow=6, steps=40):
+    """One CAV at yellow onset (n_yellow steps of yellow, then red) under the activation rule
+    and the filter. Returns (stoppable at onset, signal when it crossed: "Y", "R" or None)."""
+    a_raw = p.a_max if a_raw is None else a_raw
+    committed, held = set(), set()
+    d, v, onset = d0, v0, None
+    for k in range(steps):
+        yellow = k < n_yellow
+        st = bool(can_stop(d, v, p))
+        onset = st if onset is None else onset
+        _, red_active = red_activation(["cav"], np.array([d <= 0]), np.array([False]), np.array([yellow]),
+                                       np.array([st]), committed, held)
+        a, _ = cbf_filter(np.array([a_raw]), np.array([v]), np.array([d]), red_active,
+                          np.array([False]), np.array([np.inf]), np.array([0.0]), np.array([0.0]), p)
+        x, v = advance(0.0, v, float(a[0]), p.dt)
+        if d > 0 >= d - x:
+            return onset, "Y" if yellow else "R"
+        d -= x
+    return onset, None
+
+
+def test_yellow_onset_decided_once():
+    """A CAV that can stop at yellow onset does not cross (on yellow or red), even when the barrier
+    brings it to rest within d_s of the line (h_red < 0) while the light is still yellow; one that
+    cannot stop at onset is let through during the yellow."""
+    p = CBFParams()
+    for v0 in np.linspace(0.5, 13, 26):
+        for d0 in np.linspace(0.6, 40, 198):
+            onset, crossed_on = yellow_onset_run(d0, v0, p)
+            if onset:
+                assert crossed_on is None, f"stoppable at onset (d={d0:.2f}, v={v0:.2f}) but crossed on {crossed_on}"
+    assert yellow_onset_run(15.0, 13.0, p) == (False, "Y"), "dilemma-zone CAV not let through"
+    print("Yellow onset: CAVs that can stop at onset stop, dilemma-zone CAVs go through")
+
+
 def gamma_sweep():
     print("gamma_c sweep (smallest bumper gap, headway barrier alone vs + h_stop backstop):")
     for g in (0.2, 0.5, 1.0):
@@ -92,5 +150,7 @@ if __name__ == "__main__":
     test_red_barrier()
     test_green_barrier()  # defaults: gamma_c = 0.5 with the h_stop backstop
     test_infeasible_applies_lower_bound()
+    test_event_flags()
+    test_yellow_onset_decided_once()
     gamma_sweep()
     print("all CBF tests passed")
