@@ -1,5 +1,6 @@
 """Residual training with the K-step unrolled loss, and validation against SUMO (Sec. 4.4)."""
 import random
+import sys
 
 import numpy as np
 import torch
@@ -9,21 +10,17 @@ from .data import ModelBuffer
 from .rollout import BIG, TYPE_BIKE, TYPE_CAV, TYPE_HDV
 
 
-def _no_yield(K, st):
-    return torch.zeros((K,) + st.x.shape, dtype=torch.bool), torch.full_like(st.x, BIG)
-
-
 def unrolled_loss(model, buffer, items, K, lambda_v):
     """L(eps) = sum_k ||s_k^model - s_k^SUMO||^2 + lambda_v ||v_k^model - v_k^SUMO||^2 (Sec. 4.4).
 
     CAVs and teacher-forced road users follow their logged trajectory; the loss is taken
     over HDVs and cyclists only. A single HDV residual covers both signal regimes; the
-    red_regime flag is one of its inputs.
+    red_regime flag is one of its inputs. The pedestrian yield points are the planner's
+    (yields.py), so the residuals correct the rollout the planner runs, yield stops included.
     """
-    st, codes, tx, tv, tm = buffer.build_batch(items, K)
+    st, codes, tx, tv, tm, ya, yx = buffer.build_batch(items, K)
     is_cav = (st.vtype == TYPE_CAV).unsqueeze(0).expand_as(tm)
     forced = (is_cav & tm, tx, tv)
-    ya, yx = _no_yield(K, st)
     xs, vs, _ = model.rollout(st, codes, ya, yx, torch.full_like(st.x, BIG), use_glosa=False, forced=forced)
     mask = tm & ~is_cav & st.valid.unsqueeze(0)
     if mask.sum() == 0:
@@ -40,6 +37,7 @@ def train_residuals(model, buffer, cfg, steps, log_every=200, printer=print):
         printer("world model: no HDV/cyclist windows in B_model yet; residuals unchanged")
         return []
     history = []
+    skipped = 0
     for it in range(steps):
         # NumPy, not Python's random, which the repo's route generator reseeds with the traffic
         # seed every episode: the minibatches follow agent_seed only.
@@ -49,11 +47,31 @@ def train_residuals(model, buffer, cfg, steps, log_every=200, printer=print):
             continue
         opt.zero_grad()
         loss.backward()
-        torch.nn.utils.clip_grad_norm_(params, 1.0)
+        norm = torch.nn.utils.clip_grad_norm_(params, 1.0)
+        # One non-finite loss or gradient would write NaN into every residual weight at this
+        # step, for good (the 1 Dec full run lost its world model so at episode 21). Skip it.
+        if not (torch.isfinite(loss) and torch.isfinite(norm)):
+            skipped += 1
+            if skipped == 1:     # where it came from: the logged data, or the rollout
+                with torch.no_grad():
+                    items = [index[i] for i in pick]
+                    st, codes, tx, tv, tm, ya, yx = buffer.build_batch(items, cfg.wm_K)
+                    data = {n: int((~torch.isfinite(t.float())).sum()) for n, t in
+                            (("x", st.x), ("v", st.v), ("delay", st.delay), ("tx", tx), ("tv", tv), ("yx", yx))}
+                    is_cav = (st.vtype == TYPE_CAV).unsqueeze(0).expand_as(tm)
+                    xs, vs, _ = model.rollout(st, codes, ya, yx, torch.full_like(st.x, BIG), use_glosa=False,
+                                              forced=(is_cav & tm, tx, tv))
+                print(f"WARNING: world model: non-finite loss {float(loss)} / grad norm {float(norm)}; "
+                      f"non-finite entries in the batch {data}, in the rollout x {int((~torch.isfinite(xs)).sum())} "
+                      f"v {int((~torch.isfinite(vs)).sum())}", file=sys.stderr)
+            continue
         opt.step()
         history.append(loss.item())
         if log_every and (it + 1) % log_every == 0:
             printer(f"  world model step {it + 1}/{steps}: K-step loss {np.mean(history[-log_every:]):.4f}")
+    if skipped:
+        print(f"WARNING: world model: skipped {skipped} of {steps} residual steps with a non-finite loss or gradient",
+              file=sys.stderr)
     return history
 
 
@@ -71,9 +89,8 @@ def validate(model, buffer, horizons=(10, 20, 30), n_samples=400, seed=0):
     for use_res in (False, True):
         acc = {g: {h: {"x": [], "v": []} for h in horizons} for g in groups}
         for start in range(0, len(items), 64):
-            st, codes, tx, tv, tm = buffer.build_batch(items[start:start + 64], K)
+            st, codes, tx, tv, tm, ya, yx = buffer.build_batch(items[start:start + 64], K)
             is_cav = (st.vtype == TYPE_CAV).unsqueeze(0).expand_as(tm)
-            ya, yx = _no_yield(K, st)
             xs, vs, _ = model.rollout(st, codes, ya, yx, torch.full_like(st.x, BIG), use_glosa=False,
                                       use_residual=use_res, forced=(is_cav & tm, tx, tv))
             for g, vtype in groups.items():
@@ -117,8 +134,8 @@ def discharge_check(model, buffer, window_steps=20, min_queue=3):
                 stopped = [vid for vid in ids if f_now["v"][f_now["index"][vid]] < 0.1]
                 if len(stopped) < min_queue:
                     continue
-                st, codes, tx, tv, tm = buffer.build_batch([(buffer.episodes.index(frames), t, int(lane))], window_steps)
-                ya, yx = _no_yield(window_steps, st)
+                st, codes, tx, tv, tm, ya, yx = buffer.build_batch([(buffer.episodes.index(frames), t, int(lane))],
+                                                                   window_steps)
                 is_cav = (st.vtype == TYPE_CAV).unsqueeze(0).expand_as(tm)
                 xs, _, _ = model.rollout(st, codes, ya, yx, torch.full_like(st.x, BIG), use_glosa=False,
                                          forced=(is_cav & tm, tx, tv))

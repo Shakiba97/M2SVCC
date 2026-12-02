@@ -76,11 +76,12 @@ class UpperSAC:
         self.opt_q.zero_grad()
         q_loss.backward()
         self.opt_q.step()
+        q_mean = float(torch.min(q1, q2).detach().mean())     # diagnostics: mean min-Q of the stored actions
 
         if not update_actor:
             soft_update(self.q1_t, self.q1, self.cfg.tau_target)
             soft_update(self.q2_t, self.q2, self.cfg.tau_target)
-            return {"upper_q_loss": q_loss.item(), "upper_alpha": float(self.alpha.detach())}
+            return {"upper_q_loss": q_loss.item(), "upper_alpha": float(self.alpha.detach()), "upper_q_mean": q_mean}
 
         p, logp = self._policy(s, b["mask"])
         with torch.no_grad():
@@ -101,7 +102,11 @@ class UpperSAC:
         self.opt_alpha.step()
         soft_update(self.q1_t, self.q1, self.cfg.tau_target)
         soft_update(self.q2_t, self.q2, self.cfg.tau_target)
-        return {"upper_q_loss": q_loss.item(), "upper_pi_loss": pi_loss.item(), "upper_alpha": float(self.alpha.detach())}
+        # upper_entropy_ratio: the batch's mean entropy / log(legal phases) over states with a
+        # choice, the quantity alpha steers toward upper_target_entropy_ratio (1 = uniform, 0 = sure).
+        ratio = (entropy / torch.log(torch.clamp(n_legal, min=2)) * free).sum() / torch.clamp(free.sum(), min=1)
+        return {"upper_q_loss": q_loss.item(), "upper_pi_loss": pi_loss.item(), "upper_alpha": float(self.alpha.detach()),
+                "upper_q_mean": q_mean, "upper_entropy_ratio": float(ratio)}
 
     def state_dict(self):
         return {k: getattr(self, k).state_dict() for k in ("actor", "q1", "q2", "q1_t", "q2_t")} | {

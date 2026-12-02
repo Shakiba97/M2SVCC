@@ -76,8 +76,22 @@ class HACConfig:
     cav_speed_mode: int = 31
     # SUMO default (also used by the repo's MPC/actuated runs). A vehicle stuck this long is
     # teleported across the junction, which hides starvation in the delay metrics; use -1 to
-    # disable (episodes are then capped by run_episode's max_extra_seconds).
+    # disable (episodes are then capped by run_episode's max_extra_seconds). Used by evaluation,
+    # Stage 0 and the MPC recording, so they match the MPC/actuated results.
     time_to_teleport: int = 300
+    # time_to_teleport of training episodes (train.py; README Departures): -1 = never, so a
+    # vehicle starved at a red keeps adding delay to r_upper instead of being teleported away.
+    train_time_to_teleport: int = -1
+    # SUMO's SSM conflict device in training episodes. The repo's route generator puts it on the
+    # vTypes, and while a jam stands it keeps every nearby pair's data in memory: a forced 900 s
+    # standstill grew SUMO from 0.2 to 19 GB (0.1 GB flat without it; runs/_analysis/
+    # ssm_memtest.py), and a jammed early training episode took the trainer past 52 GB (2 Dec
+    # pilot; the PC froze twice before a cap was set). Training only logs the conflict counts and
+    # learns nothing from them, so False strips the device from training route files (those
+    # counts are then nan; right-turn conflicts are counted without it). Vehicle dynamics are
+    # unchanged (a re-run without it matched the pilot exactly). Evaluation, Stage 0 and the MPC
+    # recording keep it, so their conflict counts stay comparable with the MPC and actuated runs.
+    train_ssm: bool = False
     torch_threads: int = 8
     device: str = "cpu"
 
@@ -87,6 +101,11 @@ class HACConfig:
     # Yellow, all-red, flashing don't-walk and head-start times come from configs/set_parameters.py
     # (hrl/common/scenario.py), so the HAC and the MPC play the same signal program.
     min_green: float = 5.0                   # Eq. 5i: no two transitions in a row -> one window
+    # Longest green [s], counted from the start of the phase's green (its walk, with a head start):
+    # from then on the current phase is illegal and the upper level must change phase
+    # (upper/masking.py; README Departures). The repo's actuated program allows 45 s (maxDur)
+    # plus a 5 s extension. 0 = no cap.
+    max_green: float = 60.0
     ped_speed: float = 1.0                   # S_p in G_p (repo value) [m/s]
 
     # ------------------------------------------------------- vehicle limits (Sec. 5)
@@ -97,7 +116,14 @@ class HACConfig:
     b_max: float = 5.0
     v_max: float = 13.0                      # speed limit / vType maxSpeed
     control_range: float = 200.0             # repo communication_range [m]
-    L_exit: float = 30.0                     # lower episode ends this far past the stop line [m]
+    # Road users stay tracked (leaders, B_model) until this far past the stop line [m]; with
+    # cav_release "exit" the lower episode also runs to here.
+    L_exit: float = 30.0
+    # Where RL control of a CAV ends and SUMO's car following (the human-driven cars' vType) takes
+    # over: "stop_line", when its front bumper crosses the stop line (its lower episode ends
+    # there), or "exit", L_exit past the line (Sec. 3 as written). README Departures: under "exit"
+    # a lower policy that brakes after the line stops CAVs inside the junction.
+    cav_release: str = "stop_line"
     # Range of the lower policy's a_raw (y = tanh output):
     #   "asymmetric": [a_min, a_max], y < 0 scaled by b_max and y >= 0 by a_max, so y = 0 is a_raw = 0.
     #                 The policy can request every deceleration the CBF can apply, so it is only
@@ -195,6 +221,23 @@ class HACConfig:
     # users held one more 5 s option, the GAMS's 5 vehicle-steps) only if the upper level flips
     # phases back and forth. Outside the shares alpha, beta, gamma (README Departures).
     switch_cost: float = 0.0                 # TUNE
+    # Starvation charge (README Departures 10). Per car lane, the longest current wait w_j (SUMO
+    # getWaitingTime of its road users before the line within control_range) costs
+    # min(wait_slope * max(0, w_j - wait_grace), wait_cap) waiting road users' worth per second,
+    # on top of the delay, inside the vehicle share alpha. wait_grace = 200 s: the longest red a
+    # movement gets without being skipped (the other three phases of a cycle that covers every
+    # movement, 0/3/4/7 here, each at max_green 60 s plus its 5-10 s clearance); below it
+    # nothing changes, so normal traffic is charged its delay only. wait_cap = 30, about one full
+    # 200 m lane of cars, reached at 300 s (time_to_teleport in evaluation): one starved lane then
+    # adds about as much per option as the whole usual r_upper, and a total gridlock at most
+    # about doubles the delay cost. wait_slope = 0: off (Sec. 7.1 as written).
+    wait_grace: float = 200.0
+    wait_slope: float = 0.3
+    wait_cap: float = 30.0
+    # Each car lane's longest current wait in S_upper (min(w_j / 300, 3)), so the policy sees a lane
+    # nearing wait_grace; the lane's mean delay d_j hides one long wait among fresh arrivals.
+    # False = the S_upper of before 2 Dec 2026 (the MPC warm-start recordings made then).
+    upper_state_lane_wait: bool = True
     preference_conditioned: bool = False     # append (alpha, beta, gamma) to S_upper and sample them per episode
     # Lower (Guo et al. 2021 units: metres)
     w_f: float = 4.5                         # ICE fuel weight (Guo et al.)
@@ -210,6 +253,20 @@ class HACConfig:
     # own (hrl/lower/reward.py red_distance_credit). False = Sec. 7.2 as written: such meters earn
     # nothing, which pays a CAV to stop short of the reference under red (README Departures).
     red_distance_credit: bool = True
+    # Standstill charge: a CAV standing still (below v_stand) without right-of-way (red, or
+    # yellow it is not committed to) with more room ahead than a stopped queue needs pays
+    # w_stand * dt * excess per step. Room = the bumper gap past d_0 behind its leader, or its
+    # distance to the stop line past stand_line_gap (where SUMO stops a vehicle at a red, its
+    # jmStoplineGap) for the first in line, whichever is smaller; excess = room - stand_tol, at
+    # most stand_cap [m]. Moving CAVs pay nothing, so the eco-driving trade-off is untouched:
+    # stopping in the right place on the approach costs no fuel, only stopping short costs.
+    # 0 = Sec. 7.2 as written: moving up under red earns nothing and costs fuel, and the policy
+    # left 3-11 m gaps behind the first car of a queue (README Departures).
+    w_stand: float = 0.2                     # per m of excess room per s, TUNE
+    stand_tol: float = 0.5
+    stand_line_gap: float = 1.0
+    stand_cap: float = 10.0
+    v_stand: float = 0.1
 
     # ---------------------------------------------------------- SAC (Sec. 6.3)
     gamma_lo: float = 0.975                  # per 0.5 s step

@@ -30,6 +30,21 @@ def new_delay_cost_terms(lane_rate, ped_rate, bike_rate=None):
     return veh, ped, bike
 
 
+def wait_cost_rate(cfg, lane, x, wait, n_car_lanes):
+    """Starvation charge per second right now (README Departures 10), the longest current wait,
+    and per car lane j the longest current wait w_j of its road users before the line within
+    control_range (0 for an empty lane). lane[i] indexes plan.road_lane_ids (car lanes first),
+    wait[i] is SUMO's getWaitingTime. Charge = sum_j min(wait_slope * max(0, w_j - wait_grace),
+    wait_cap), in waiting road users' worth per second."""
+    lane, x, wait = np.asarray(lane, int), np.asarray(x, float), np.asarray(wait, float)
+    lane_wait = np.zeros(n_car_lanes)
+    m = (lane < n_car_lanes) & (x < 0) & (x >= -cfg.control_range)
+    if m.any():
+        np.maximum.at(lane_wait, lane[m], wait[m])
+    charge = np.minimum(cfg.wait_slope * np.maximum(0.0, lane_wait - cfg.wait_grace), cfg.wait_cap)
+    return float(charge.sum()), float(lane_wait.max()) if n_car_lanes else 0.0, lane_wait
+
+
 def upper_cost_terms(lane_n, lane_d, ped_n, ped_d, bike_n=None, bike_d=None):
     """Instantaneous sums  sum_j n_j d_j,  sum_m N_m D_m,  sum_n n_n d_n  (Sec. 7.1).
 

@@ -97,7 +97,8 @@ class LowerSAC:
             q_t = torch.min(self.q1_t(torch.cat([s2, a2], -1)), self.q2_t(torch.cat([s2, a2], -1))).squeeze(-1)
             y = r + gamma * (1 - d) * (q_t - self.alpha * logp2)
         sa = torch.cat([s, a], -1)
-        q_loss = F.mse_loss(self.q1(sa).squeeze(-1), y) + F.mse_loss(self.q2(sa).squeeze(-1), y)
+        q1, q2 = self.q1(sa).squeeze(-1), self.q2(sa).squeeze(-1)
+        q_loss = F.mse_loss(q1, y) + F.mse_loss(q2, y)
         self.opt_q.zero_grad()
         q_loss.backward()
         self.opt_q.step()
@@ -121,7 +122,10 @@ class LowerSAC:
         soft_update(self.q1_t, self.q1, self.cfg.tau_target)
         soft_update(self.q2_t, self.q2, self.cfg.tau_target)
 
-        return {"lower_q_loss": q_loss.item(), "lower_pi_loss": pi_loss.item(), "lower_alpha": float(self.alpha.detach())}
+        # Diagnostics (logging only): the batch's mean min-Q of the stored actions, and the
+        # policy's entropy estimate -E[log pi] of a_raw (in acceleration units, after the tanh map).
+        return {"lower_q_loss": q_loss.item(), "lower_pi_loss": pi_loss.item(), "lower_alpha": float(self.alpha.detach()),
+                "lower_q_mean": float(torch.min(q1, q2).detach().mean()), "lower_entropy": float(-logp.detach().mean())}
 
     def state_dict(self):
         return {k: getattr(self, k).state_dict() for k in ("actor", "q1", "q2", "q1_t", "q2_t")} | {

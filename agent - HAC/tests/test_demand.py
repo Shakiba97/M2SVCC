@@ -120,6 +120,20 @@ def test_route_file():
         assert f'from="{start}" to="{end}"' in text
 
 
+def test_strip_ssm():
+    # cfg.train_ssm = False: the repo generator's SSM device parameters go, nothing else changes.
+    from hrl.env.sumo_env import strip_ssm
+    with open(os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                           "environment", "sumo_routes_generator.py")) as f:
+        gen = f.read()
+    params = re.findall(r'<param key="(?:has\.ssm\.device|device\.ssm\.[a-z]+)"[^>]*/>', gen)
+    assert len(params) >= 2
+    text = '<vType id="cars" accel="2.6">\n    ' + "\n    ".join(params) + '\n</vType>\n<vehicle id="WE_0"/>\n'
+    out = strip_ssm(text)
+    assert "ssm" not in out and '<vType id="cars" accel="2.6">' in out and '<vehicle id="WE_0"/>' in out
+    assert strip_ssm(out) == out
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

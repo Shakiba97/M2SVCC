@@ -23,6 +23,7 @@ class Option:
     veh_int: float = 0.0
     ped_int: float = 0.0
     bike_int: float = 0.0
+    wait_int: float = 0.0    # starvation charge (cfg.wait_slope) integrated over the option
     corr2: float = 0.0
     targets: dict = field(default_factory=dict)
     # Window-end credit for meters driven without right-of-way (lower/reward.py

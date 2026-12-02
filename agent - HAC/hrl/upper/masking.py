@@ -1,4 +1,5 @@
-"""Phase timers and the upper action mask: minimum pedestrian green G_p and minimum green (Sec. 5.3)."""
+"""Phase timers and the upper action mask: minimum pedestrian green G_p and minimum green (Sec. 5.3),
+and a maximum green (cfg.max_green, README Departures)."""
 import numpy as np
 
 
@@ -31,9 +32,16 @@ class PhaseTracker:
     def ped_active(self):
         return self.gp > 0
 
+    @property
+    def maxed_out(self):
+        """The current phase has had its longest green (cfg.max_green; 0 = no cap)."""
+        return self.cfg.max_green > 0 and self.g_elapsed >= self.cfg.max_green
+
     def mask(self):
         m = np.ones(self.plan.n_phases, np.float32)
         if (self.ped_active and self.ped_elapsed < self.hold) or self.g_elapsed < self.cfg.min_green:
             m[:] = 0.0
             m[self.k] = 1.0
+        elif self.maxed_out:        # longest green reached: the phase must change
+            m[self.k] = 0.0
         return m

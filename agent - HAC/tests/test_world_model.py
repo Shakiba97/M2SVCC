@@ -1,13 +1,21 @@
 """Stand-alone checks of the lane rollout (no SUMO). Run: python tests/test_world_model.py"""
 import os
 import sys
+from types import SimpleNamespace
 
+import numpy as np
 import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hac_config import HACConfig  # noqa: E402
 from hrl.upper.signal_plan import GREEN, RED, YELLOW  # noqa: E402
+from hrl.world_model.data import ModelBuffer  # noqa: E402
+from hrl.world_model.planner import WorldModelPlanner  # noqa: E402
 from hrl.world_model.rollout import BIG, STOP_HOLD, TYPE_CAV, TYPE_HDV, LaneState, LaneWorldModel  # noqa: E402
+from hrl.world_model.training import unrolled_loss  # noqa: E402
+
+# Signal links 0 (through) and 1 (permitted turn onto the exit leg of crossing "c"); crossing link 2.
+YIELD_PLAN = dict(link_conflict_crossing={1: "c"}, link_via_length={1: 12.0}, crossing_link={"c": 2})
 
 
 def make_lane(xs, vs, types):
@@ -137,6 +145,53 @@ def test_residual_sees_regime():
     print(f"queued follower: residual {r_red:+.3f} m/s^2 on red vs {r_green:+.3f} on green (random last layer)")
 
 
+def test_training_windows_use_planner_yield_rule():
+    """B_model windows rebuild the planner's yield points: same rule, same inputs, same stops."""
+    states = ["Ggr", "GgG", "GgG", "yyG", "rrG", "rrr"]
+    plan = SimpleNamespace(all_states=states, **YIELD_PLAN)
+    buf = ModelBuffer(plan=plan)
+    buf.start_episode()
+    for s in states:     # a crossed road user ahead, the turner 5 m before the line, a through vehicle behind
+        buf.add_frame(["ahead", "turn", "thru"], [0] * 3, [3.0, -5.0, -15.0], [5.0] * 3, [5.0] * 3, [TYPE_HDV] * 3,
+                      [GREEN] * 3, [0.0] * 3, link=[1, 1, 0], state=s, peds={"c": 2})
+    K = len(states) - 1
+    ya, yx = buf.build_batch([(0, 0, 0)], K)[5:]
+    links = np.array([[-1, 1, 0]])        # past the line: no link, as planner._lane_batch
+    ya_p, yx_p = WorldModelPlanner._yield(SimpleNamespace(plan=plan), list(range(K)), links, {"c": 2})
+    assert torch.equal(ya, ya_p) and torch.equal(yx, yx_p)
+    assert ya[:, 0, 1].tolist() == [False, True, True, False, False], ya[:, 0, 1]   # walk on and own link green
+    assert yx[0, 1].item() == 12.0 and not ya[:, 0, 0].any() and not ya[:, 0, 2].any()
+    for f in buf.episodes[0]:
+        f["peds"] = {"c": 0}
+    assert not buf.build_batch([(0, 0, 0)], K)[5].any(), "no waiting pedestrians: no yield point"
+    for f in buf.episodes[0]:
+        del f["link"], f["state"], f["peds"]
+    assert not buf.build_batch([(0, 0, 0)], K)[5].any(), "frames logged without yield data: no yield point"
+    print("training windows and the planner give the same yield points")
+
+
+def test_unrolled_loss_applies_yield_points():
+    """A turner that stops for pedestrians is explained by the backbone once training applies yield points."""
+    cfg = HACConfig()
+    wm = LaneWorldModel(cfg)
+    K = 30
+    st = make_lane([-10.0], [10.0], [TYPE_HDV])
+    with torch.no_grad():
+        xs, vs, _ = wm.rollout(st, torch.full((K, 1, 1), GREEN), torch.ones((K, 1, 1), dtype=torch.bool),
+                               torch.full((1, 1), 12.0), torch.full((1, 1), BIG), use_glosa=False)
+    buf = ModelBuffer(plan=SimpleNamespace(all_states=[], **YIELD_PLAN))
+    buf.start_episode()
+    for k in range(K + 1):     # the "logged" trajectory: it stops at the yield point
+        buf.add_frame(["turn"], [0], [xs[k, 0, 0].item()], [vs[k, 0, 0].item()], [5.0], [TYPE_HDV], [GREEN], [0.0],
+                      link=[1], state="GgG", peds={"c": 3})
+    with torch.no_grad():
+        with_yield = unrolled_loss(wm, buf, [(0, 0, 0)], K, cfg.wm_lambda_v).item()
+        buf.plan = None
+        without = unrolled_loss(wm, buf, [(0, 0, 0)], K, cfg.wm_lambda_v).item()
+    print(f"backbone K-step loss on a yielding turner: {with_yield:.2e} with yield points, {without:.1f} without")
+    assert with_yield < 1e-6 and without > 10.0
+
+
 if __name__ == "__main__":
     test_red_then_green_discharge()
     test_glosa_coasts_on_red()
@@ -144,4 +199,6 @@ if __name__ == "__main__":
     test_yellow_decided_once()
     test_gradients_reach_residuals()
     test_residual_sees_regime()
+    test_training_windows_use_planner_yield_rule()
+    test_unrolled_loss_applies_yield_points()
     print("all world-model tests passed")

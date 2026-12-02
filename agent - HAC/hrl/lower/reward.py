@@ -19,11 +19,26 @@ def ev_power_kw(v, a):
     return np.maximum(0.0, (1266 * v * a + 1266 * 9.8 * 0.006 * v + 1.3 * v ** 3) / 1000.0)
 
 
-def lower_step_reward(cfg, *, is_ev, v, a, dist, gated, a_raw, a_star, gap_next, v_next, has_lead_next):
+def standstill_excess(cfg, *, gated, v_next, gap_next, has_lead_next, d_stop_next):
+    """Room a CAV standing without right-of-way leaves beyond what a stopped queue needs [m]
+    (cfg.w_stand): min(gap past d_0 behind its leader, distance to the line past
+    stand_line_gap) - stand_tol, in [0, stand_cap]; 0 when moving, gated or past the line."""
+    gap_room = np.where(has_lead_next, np.asarray(gap_next, float) - cfg.d_0, np.inf)
+    room = np.minimum(gap_room, np.asarray(d_stop_next, float) - cfg.stand_line_gap)
+    excess = np.clip(room - cfg.stand_tol, 0.0, cfg.stand_cap)
+    standing = ~np.asarray(gated, bool) & (np.asarray(v_next, float) < cfg.v_stand)
+    return np.where(standing, excess, 0.0)
+
+
+def lower_step_reward(cfg, *, is_ev, v, a, dist, gated, a_raw, a_star, gap_next, v_next, has_lead_next,
+                      d_stop_next=None):
     """Per-step lower reward without the window-end terms (Sec. 7.2). Arrays over CAVs.
 
     The distance term m_t pays only meters driven with right-of-way (gated); with
     red_distance_credit on, the others are paid at the window end, up to the reference's.
+    With d_stop_next (distance to the stop line after the step) and w_stand > 0, standing
+    without right-of-way short of where a stopped queue needs to be is charged
+    (standstill_excess; README Departures).
     """
     dt = cfg.dt
     energy = np.where(is_ev, cfg.w_e * ev_power_kw(v, a) * dt, cfg.w_f * ice_fuel_rate(v, a) * dt)
@@ -31,8 +46,13 @@ def lower_step_reward(cfg, *, is_ev, v, a, dist, gated, a_raw, a_star, gap_next,
     intervention = cfg.w_s * dt * np.maximum(0.0, a_raw - a_star)
     headway = np.where(has_lead_next,
                        cfg.lambda_safe * np.maximum(0.0, cfg.tau_h * v_next + cfg.d_0 - gap_next) ** 2, 0.0)
-    total = -energy + distance - intervention - headway
-    parts = {"energy": energy, "distance": distance, "intervention": intervention, "headway": headway}
+    standstill = np.zeros(np.shape(v))
+    if cfg.w_stand > 0 and d_stop_next is not None:
+        standstill = cfg.w_stand * dt * standstill_excess(cfg, gated=gated, v_next=v_next, gap_next=gap_next,
+                                                          has_lead_next=has_lead_next, d_stop_next=d_stop_next)
+    total = -energy + distance - intervention - headway - standstill
+    parts = {"energy": energy, "distance": distance, "intervention": intervention, "headway": headway,
+             "standstill": standstill}
     return total, parts
 
 

@@ -13,9 +13,11 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hac_config import HACConfig  # noqa: E402
 from hrl.env.sumo_env import HRLIntersection  # noqa: E402
-from hrl.lower.reward import red_distance_credit  # noqa: E402
-from hrl.upper.reward import upper_cost_terms  # noqa: E402
+from hrl.lower.reward import lower_step_reward, red_distance_credit, standstill_excess  # noqa: E402
+from hrl.upper.reward import upper_cost_terms, wait_cost_rate  # noqa: E402
 from hrl.upper.signal_plan import GREEN, RED  # noqa: E402
+from hrl.upper.decision import UpperDecisionMixin  # noqa: E402
+from hrl.upper.option import Option  # noqa: E402
 from hrl.world_model.planner import WorldModelPlanner  # noqa: E402
 from hrl.world_model.rollout import BIG, TYPE_CAV, TYPE_HDV, LaneState, LaneWorldModel  # noqa: E402
 from test_bike_setup import plan_for  # noqa: E402
@@ -151,6 +153,80 @@ def test_lookahead_pedestrian_wait():
     assert wait(hold) == 0.0
     assert wait(serve) == n_clear * me.cfg.dt and n_clear > 0
     assert wait(away) == len(away) * me.cfg.dt
+
+
+def test_starvation_charge_per_lane():
+    # Per car lane only its longest wait counts, and only past wait_grace (200 s): 0.3 waiting road
+    # users' worth per second past it, at most 30 per lane. Bike lanes, road users past the line and
+    # those beyond control_range are left out.
+    cfg = HACConfig()
+    J = 12
+    lane = [0, 0, 3, 11, 12, 2, 5]                       # 12 = first bike lane
+    x = [-5.0, -12.0, -40.0, -1.0, -3.0, 4.0, -250.0]    # 4.0: past the line; -250: beyond control_range
+    wait = [260.0, 100.0, 150.0, 900.0, 900.0, 900.0, 900.0]
+    rate, longest, lane_wait = wait_cost_rate(cfg, lane, x, wait, J)
+    assert lane_wait[0] == 260.0 and lane_wait[3] == 150.0 and lane_wait[11] == 900.0
+    assert lane_wait[2] == 0.0 and lane_wait[5] == 0.0 and longest == 900.0
+    assert abs(rate - (0.3 * 60.0 + 30.0)) < 1e-9          # lane 0: 60 s past the grace; lane 11: capped
+    assert wait_cost_rate(cfg, [], [], [], J)[:2] == (0.0, 0.0)
+    assert wait_cost_rate(HACConfig(wait_slope=0.0), lane, x, wait, J)[0] == 0.0
+
+
+def test_starvation_charge_leaves_normal_waits_alone():
+    # Any number of road users waiting up to 200 s costs nothing extra; a whole gridlock costs at
+    # most 30 per lane.
+    cfg = HACConfig()
+    lane = np.repeat(np.arange(12), 25)
+    x = -np.tile(np.arange(1, 26) * 7.0, 12)
+    assert wait_cost_rate(cfg, lane, x, np.full(lane.size, 199.0), 12)[0] == 0.0
+    assert wait_cost_rate(cfg, lane, x, np.full(lane.size, 5000.0), 12)[0] == 12 * cfg.wait_cap
+
+
+def test_wait_charge_in_r_upper():
+    # r_upper = -scale [alpha (veh + wait) + beta ped + gamma bike + switch]: the waiting-time
+    # integral sits in the vehicle share.
+    cfg = HACConfig()
+    stats = {k: 0.0 for k in ("upper_nonfinite_rows", "r_upper_sum", "upper_decisions", "upper_cost_veh",
+                              "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "upper_switch_penalty",
+                              "upper_cbf_penalty")}
+    opt = Option(k=0, schedule=[0] * 10, n_clear=0, s_upper=np.zeros(3), mask=np.ones(8),
+                 veh_int=10.0, ped_int=4.0, bike_int=2.0, wait_int=6.0)
+    me = SimpleNamespace(cfg=cfg, option=opt, weights=(cfg.alpha, cfg.beta, cfg.gamma_bike), stats=stats,
+                         training=False, demo_rows=None, episode=0, _last_cost=(0, 0, 0), _last_wait=0.0)
+    UpperDecisionMixin._finish_option(me, np.zeros(3), np.ones(8), False)
+    expect = -cfg.upper_reward_scale * (cfg.alpha * 16.0 + cfg.beta * 4.0 + cfg.gamma_bike * 2.0)
+    assert abs(stats["r_upper_sum"] - expect) < 1e-12 and stats["upper_cost_wait"] == 6.0
+
+
+def test_standstill_excess():
+    # Standing at a red: room past d_0 behind the leader, or past stand_line_gap before the line,
+    # beyond stand_tol, is charged; none in a tight queue, at the line, moving, with right-of-way.
+    cfg = HACConfig()
+    ex = lambda **k: float(standstill_excess(cfg, **{n: np.array([v]) for n, v in k.items()})[0])  # noqa: E731
+    base = dict(gated=False, v_next=0.0, has_lead_next=True, d_stop_next=12.0)
+    assert ex(**base, gap_next=2.0) == 0.0                                   # tight queue (SUMO's 2 m)
+    assert abs(ex(**base, gap_next=4.7) - (4.7 - 2.0 - 0.5)) < 1e-12        # the 2nd car's gap
+    assert ex(gated=False, v_next=0.0, has_lead_next=False, gap_next=np.inf, d_stop_next=1.0) == 0.0   # at the line
+    assert abs(ex(gated=False, v_next=0.0, has_lead_next=False, gap_next=np.inf, d_stop_next=5.0) - 3.5) < 1e-12
+    assert ex(gated=False, v_next=0.0, has_lead_next=True, gap_next=9.0, d_stop_next=2.0) == 0.5  # line is nearer
+    assert ex(gated=False, v_next=0.0, has_lead_next=False, gap_next=np.inf, d_stop_next=80.0) == cfg.stand_cap
+    assert ex(**{**base, "v_next": 0.5}, gap_next=6.0) == 0.0                # moving: never charged
+    assert ex(**{**base, "gated": True}, gap_next=6.0) == 0.0                # green: never charged
+    assert ex(gated=False, v_next=0.0, has_lead_next=False, gap_next=np.inf, d_stop_next=-3.0) == 0.0  # crossed
+
+
+def test_standstill_term_in_lower_reward():
+    cfg = HACConfig()
+    one = lambda x, t=float: np.array([x], dtype=t)  # noqa: E731
+    kw = dict(is_ev=one(False, bool), v=one(0.0), a=one(0.0), dist=one(0.0), gated=one(False, bool),
+              a_raw=one(0.0), a_star=one(0.0), gap_next=one(4.7), v_next=one(0.0), has_lead_next=one(True, bool))
+    r0, p0 = lower_step_reward(cfg, **kw)                                    # no d_stop_next: not charged
+    r1, p1 = lower_step_reward(cfg, **kw, d_stop_next=one(12.0))
+    assert p0["standstill"][0] == 0.0
+    assert abs(p1["standstill"][0] - cfg.w_stand * cfg.dt * 2.2) < 1e-12
+    assert abs((r0 - r1)[0] - p1["standstill"][0]) < 1e-12
+    r2, p2 = lower_step_reward(HACConfig(w_stand=0.0), **kw, d_stop_next=one(12.0))
+    assert p2["standstill"][0] == 0.0 and r2[0] == r0[0]
 
 
 if __name__ == "__main__":

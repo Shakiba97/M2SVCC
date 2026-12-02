@@ -11,12 +11,14 @@ ones used for the MPC and actuated runs. Differences:
     start() of a process prints the SUMO version and warns if it is not cfg.sumo_version;
   * close() only closes this run's SUMO;
   * per-road-user tracking in odometer coordinates: x = position relative to the stop line,
-    kept after the road user crosses so the lower level can run to L_exit. Car lanes and bike
+    kept after the road user crosses, until L_exit (leaders, B_model; with cfg.cav_release "exit"
+    the lower level also runs to L_exit). Car lanes and bike
     lanes are tracked (obs["lane"] indexes plan.road_lane_ids); cyclists are flagged is_bike;
   * the signal set-up is the one in configs/set_parameters.py (hrl/common/scenario.py), and the
     Exclusive cyclist lane-change rule of apply_control_commands is applied every step.
 """
 import os
+import re
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -28,6 +30,13 @@ from environment.single_intersection import SingleIntersection
 from ..common.scenario import Scenario
 from ..upper.signal_plan import GREEN, SignalPlan, char_code
 from ..world_model.rollout import TYPE_BIKE, TYPE_CAV, TYPE_HDV
+
+_SSM_PARAM = re.compile(r'\s*<param key="(?:has\.ssm\.device|device\.ssm\.[A-Za-z.-]+)"[^>]*/>')
+
+
+def strip_ssm(route_xml):
+    """A route file's text without the SSM conflict-device parameters on its vTypes (cfg.train_ssm)."""
+    return _SSM_PARAM.sub("", route_xml)
 
 
 class HRLIntersection(SingleIntersection):
@@ -61,13 +70,25 @@ class HRLIntersection(SingleIntersection):
         self.teleported = set()      # SUMO teleports jump vehicles across the junction (not red running)
         self._link_routes = {}       # signal link index -> its lanes in driving order
         self._current_index = None
+        self.ssm = True              # SSM conflict device on (start(ssm=False): training without it)
 
     # ------------------------------------------------------------------ lifecycle
-    def start(self, program="hrl"):
+    def start(self, program="hrl", time_to_teleport=None, ssm=True):
         """program: "hrl" (the HAC sets every step's signal), "cyclic" (the fixed-time Stage 0
         baseline sets it, hrl/env/baseline.py) or "actuated" (the repo's actuated program;
-        Concurrent only, the Exclusive network has none)."""
+        Concurrent only, the Exclusive network has none). time_to_teleport: None uses
+        cfg.time_to_teleport (training episodes pass cfg.train_time_to_teleport). ssm False
+        strips the SSM conflict device from this run's route file (training episodes pass
+        cfg.train_ssm); the conflict counts are then nan."""
         cfg = self.cfg
+        self.ssm = ssm
+        if not ssm:
+            with open(self.route_file) as f:
+                routes = f.read()
+            with open(self.route_file, "w") as f:
+                f.write(strip_ssm(routes))
+        if time_to_teleport is None:
+            time_to_teleport = cfg.time_to_teleport
         if cfg.sumo_gui and traci.isLibsumo():
             raise SystemExit("sumo_gui needs the TraCI backend: rerun with HAC_SUMO_BACKEND=traci")
         if not self.scenario.has_program(program):
@@ -77,12 +98,13 @@ class HRLIntersection(SingleIntersection):
                "--seed", str(self.paras["sumo_seed"]),
                "--route-files", self.route_file,    # replaces the .sumocfg's shared route file
                "--queue-output", self.queue_file, "--tripinfo-output", self.trip_file,
-               "--device.ssm.file", self.ssm_file,  # cyclist / vehicle conflicts (the vTypes carry SSM devices)
                "--step-length", str(cfg.dt), "--no-step-log", "true", "--verbose", "false",
                "--no-warnings", "true", "--start"]
+        if ssm:
+            cmd += ["--device.ssm.file", self.ssm_file]   # cyclist / vehicle conflicts (the vTypes carry SSM devices)
         if cfg.ballistic:
             cmd += ["--step-method.ballistic", "true"]
-        cmd += ["--time-to-teleport", str(cfg.time_to_teleport)]
+        cmd += ["--time-to-teleport", str(time_to_teleport)]
         if program == "actuated":
             # The actuated tlLogic writes detector output to a file named "NULL" next to the
             # config (a tracked repo file); point it into this run's folder instead.
@@ -157,7 +179,7 @@ class HRLIntersection(SingleIntersection):
         present = set(traci.vehicle.getIDList())
         t_now = traci.simulation.getTime()
         ids, lane, x, v, acc, length, code, delay, link, odo, bike = [], [], [], [], [], [], [], [], [], [], []
-        delay_new = []
+        delay_new, wait = [], []
         exited, exited_kin = [], {}
         for vid in list(self.tracked) + [i for i in on_lane if i not in self.tracked]:
             if vid not in present:
@@ -198,6 +220,8 @@ class HRLIntersection(SingleIntersection):
                      else traci.vehicle.getWaitingTime(vid))
             delay.append(d_now)
             delay_new.append(self._delay_gained(vid, d_now, t_now))
+            # seconds stopped without a break (the starvation charge and S_upper's lane waits, README Departures 10)
+            wait.append(d_now if self.cfg.upper_delay != "time_loss" else traci.vehicle.getWaitingTime(vid))
             lk = tr["link"] if tr["on_lane"] else -1
             link.append(lk)
             code.append(char_code(state[lk]) if lk >= 0 else GREEN)
@@ -207,7 +231,7 @@ class HRLIntersection(SingleIntersection):
         return {"ids": ids, "index": {vid: i for i, vid in enumerate(ids)}, "exited": exited,
                 "exited_kin": exited_kin,
                 "lane": arr(lane, np.int64), "x": arr(x), "v": arr(v), "a": arr(acc), "L": arr(length),
-                "delay": arr(delay), "delay_new": arr(delay_new), "link": arr(link, np.int64), "code": arr(code, np.int64), "odo": arr(odo),
+                "delay": arr(delay), "delay_new": arr(delay_new), "wait": arr(wait), "link": arr(link, np.int64), "code": arr(code, np.int64), "odo": arr(odo),
                 "is_cav": np.array([vid in self.cav_ids for vid in ids], dtype=bool),
                 "is_ev": np.array([vid in self.ev_ids for vid in ids], dtype=bool),
                 "is_bike": np.array(bike, dtype=bool),
@@ -406,7 +430,9 @@ class HRLIntersection(SingleIntersection):
 
     def conflicts(self):
         """(bike-bike, bike-vehicle, vehicle-vehicle) conflicts from this run's SSM output, counted
-        as in the repo's get_number_of_conflicts."""
+        as in the repo's get_number_of_conflicts; nan when the run had no SSM device (start(ssm=False))."""
+        if not self.ssm:
+            return float("nan"), float("nan"), float("nan")
         try:
             return self.get_number_of_conflicts(self.ssm_file, self.tls)
         except (OSError, ET.ParseError):

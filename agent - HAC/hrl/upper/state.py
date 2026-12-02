@@ -10,7 +10,8 @@ counted in that lane's numbers, as SUMO reports them.
 Differences from the methodology's vector: n_ped is per served crossing so the policy can
 tell which phase would serve the waiting pedestrians; the pedestrian and cyclist waiting
 times are added; cyclists are per bike lane instead of one n_bike; t_cycle is left out,
-since phases are chosen acyclically and no phase starts a cycle.
+since phases are chosen acyclically and no phase starts a cycle. With upper_state_lane_wait,
+each car lane's longest current wait is appended (README Departures 10).
 """
 import numpy as np
 
@@ -18,7 +19,7 @@ from ..common.encoding import one_hot
 
 
 def upper_obs(cfg, plan, *, phase_k, g_elapsed, q, n, d, v, ped_counts, ped_delays, t_ped_elapsed, bike_q,
-              bike_n, bike_d, weights=None):
+              bike_n, bike_d, weights=None, lane_wait=None):
     parts = [
         one_hot(phase_k, plan.n_phases),
         [g_elapsed / 60.0],
@@ -33,6 +34,9 @@ def upper_obs(cfg, plan, *, phase_k, g_elapsed, q, n, d, v, ped_counts, ped_dela
         np.asarray(bike_n) / 10.0,
         np.asarray(bike_d) / 60.0,
     ]
+    if cfg.upper_state_lane_wait:     # each car lane's longest current wait (README Departures 10)
+        w = np.zeros(len(plan.lane_ids)) if lane_wait is None else np.asarray(lane_wait, float)
+        parts.append(np.minimum(w / 300.0, 3.0))
     if cfg.preference_conditioned:
         parts.append(weights if weights is not None else [cfg.alpha, cfg.beta, cfg.gamma_bike])
     return np.concatenate([np.asarray(p, np.float32).ravel() for p in parts])
@@ -40,4 +44,5 @@ def upper_obs(cfg, plan, *, phase_k, g_elapsed, q, n, d, v, ped_counts, ped_dela
 
 def upper_dim(cfg, plan):
     return (plan.n_phases + 1 + 4 * len(plan.lane_ids) + 2 * len(plan.served_crossings) + 1
-            + 3 * len(plan.bike_lane_ids) + (3 if cfg.preference_conditioned else 0))
+            + 3 * len(plan.bike_lane_ids) + (3 if cfg.preference_conditioned else 0)
+            + (len(plan.lane_ids) if cfg.upper_state_lane_wait else 0))

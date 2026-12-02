@@ -52,7 +52,7 @@ $PY evaluate.py --run-name phase1 --set upper_lookahead=True   # same agent with
 
 Any `HACConfig` field ([hac_config.py](hac_config.py)) can be overridden with
 `--set name=value` (repeatable) or `--config file.json`. Outputs go to `runs/<run-name>/`:
-`config.json`, `train_log.csv`, `checkpoints/`, `results/` and `eval/` or `eval_lookahead/` (repo-format results
+`config.json`, `train_log.csv`, `wm_validation.jsonl`, `checkpoints/`, `results/` and `eval/` or `eval_lookahead/` (repo-format results
 files; `evaluate.py --out` names another folder), `world_model.pt`, `b_model.pt`, `world_model_validation.json`, and `sim/` (each episode's SUMO route file and tripinfo, queue and SSM outputs; evaluations are
 named `<eval folder>_<ped>_<bike>_<seed>` or `<eval folder>_sampled_<seed>`, so the files behind
 every results file are kept; HAC does not touch
@@ -60,6 +60,79 @@ every results file are kept; HAC does not touch
 
 Smoke-tested on short (120–180 s) simulations; a full 900 s episode takes several minutes
 of wall time early in training (an untrained lower policy crawls).
+
+### Training log
+
+`train_log.csv` has one row per episode. `evaluate.py`'s `summary.csv` has the same statistics,
+taken with the deterministic policy. They are logging only: nothing below changes what the agents
+see, do or learn. Sums are taken in [hrl/hac_loop.py](hrl/hac_loop.py), where each quantity is
+computed, and turned into rates in `HACController._episode_rates`.
+
+- **CBF reliance.** `cbf_intervention_rate` counts any barrier correction above 1e-9 m/s², so read
+  it together with the correction size. `cbf_corr_per_step` and `cbf_corr_per_intervention` are
+  the mean a_raw − a* (also given per barrier: `_red`, `_green`, `_stop`), and `cbf_rate_gt01` /
+  `cbf_rate_gt05` count only corrections above 0.1 / 0.5 m/s². `cbf_corr2_sum` is the Σ corr²
+  that `lambda_cbf` charges the upper level. Red-barrier interventions also depend on how long the
+  upper level holds CAVs at red; the green and stop barriers are the cleaner lower-level signal.
+- **Safety margins of the observed state** (measured before the step's action):
+  `h_green_neg_rate` is the share of CAV-steps with a leader where gap < τ_h·v + d_0 (cut-ins
+  included), and `h_green_neg_depth_mean` is how far below. `red_cannot_stop_rate` is the share of
+  red-active CAV-steps with d_stop < v²/2b_max. `dilemma_commits` counts the CAVs that could not
+  stop at yellow onset. `hard_brake_rate` is the share of commanded a* ≤ −3 m/s²; `jerk_abs_mean`
+  is computed from consecutive commanded a*.
+- **Lower level.** `r_lower_per_step` is `r_lower_sum` per CAV-step (the sum grows with demand).
+  `r_lower_{energy,distance,intervention,headway,goal}_sum` are the signed terms; they add up to
+  `r_lower_sum`, plus `red_credit_sum` when `red_distance_credit` is on (shaping is not part of
+  `r_lower_sum`). `r_lower_intervention_share` is |intervention| / Σ|terms|.
+  `goal_reached_share` counts CAVs within 2 m of their window-end target with no more than 2 m of
+  overshoot, and `mean_goal_overshoot` is the distance past s_ref. Like `mean_goal_shortfall`,
+  both cover only CAVs still under RL control at the option's end, so with `cav_release`
+  "stop_line" a CAV that crosses during the option is not counted. `a_raw_mean`, `a_raw_std` and
+  `a_raw_saturation` (share with |tanh| > 0.99) cover the policy's own actions, not the
+  `lower_random_steps` of the warm-up; a policy that has collapsed to full braking shows as
+  `a_raw_mean` near a_min with high saturation.
+- **SAC diagnostics.** `*_q_loss` and `*_pi_loss` are episode means over the updates (they used to
+  be the last minibatch's value), and `*_alpha` is the value after the last update.
+  `lower_q_mean` / `upper_q_mean` are the batch mean of min(Q1, Q2) for the stored actions.
+  `lower_entropy` is −E[log π] of a_raw. `upper_entropy_ratio` is entropy / log(legal phases),
+  the quantity alpha steers toward `upper_target_entropy_ratio`. `lower_updates` and
+  `upper_updates` are the update counts.
+- **Upper level.** `upper_cost_{veh,ped,bike}` are the unweighted cost integrals behind `r_upper`
+  (their units follow `upper_delay_charge`). `upper_switch_penalty` and `upper_cbf_penalty` are
+  the amounts subtracted from `r_upper`. `weight_*` are the episode's (α, β, γ), which vary with
+  `preference_conditioned`. `decisions_policy` and `decisions_random` count how phases were
+  chosen; forced choices are `masked_decisions`.
+- **World model, online.** At each option's end, the prediction made at its start
+  (`planner.compute_targets`) is compared with SUMO. `wm_online_{hdv,bike}_pos_rmse` and `_bias`
+  give the position error (predicted − observed; > 0 means the model expected the road user
+  further on) for road users still tracked. "hdv" means every SUMO-driven car, so with
+  `cav_release` "stop_line" it includes CAVs past the stop line (up to L_exit), even with
+  `penetration` 1. `wm_online_queue_mae` and `_bias` give the error in
+  each car lane's halting count; the rollout has no arrivals, so the bias leans negative.
+  Options without a CAV before the line have no rollout (`wm_pred_options` counts the scored
+  ones). `wm_nonfinite_targets` counts CAVs given no target because the rollout returned a
+  non-finite s_ref; a nonzero value, or nan in the `wm_online_*` and `wm_val_*` columns, means
+  the world model has broken down.
+- **World model, held out.** Before fine-tuning on an episode, `train.py` runs `validate()` on
+  that episode's frames (test-then-train), so the check is on traffic the model has not trained
+  on, under the current policy. `wm_val_*` are the key numbers, and `wm_validation.jsonl` holds
+  every episode's full report. Two caveats: with `penetration` 1 (the repo default) there are no
+  HDVs before the line, so the `wm_val_hdv_*` columns are nan; and queues led by CAVs are
+  teacher-forced, so the discharge check then reproduces SUMO trivially.
+- **Traffic.** These come from the episode's tripinfo file (`runner.trip_distribution`), because
+  every training episode overwrites `tripinfo_train.xml`: `*_time_loss_p95` and `_max` per mode,
+  `ped_wait_max`, and `cav_` / `hdv_` `trips`, `time_loss` and `stops` (a stop is SUMO's
+  `waitingCount`). Only finished trips are counted, as in the repo's averages, so a capped,
+  jammed episode leaves its worst trips out. `fuel_hdv_mg` and `power_cav_kws` are per vehicle,
+  as in the results file.
+- **Compute.** `upper_decision_ms_*` is the time to choose a phase plus compute the world-model
+  targets, without transition storage or SAC updates. `lower_act_ms_*` is the time for the
+  actor and the CBF over all CAVs in one step.
+
+Training rows mix a different demand level, a stochastic policy, and exploration that shrinks on
+its own. Average them over blocks of 27 episodes (each block covers every demand level once).
+For clean learning curves, evaluate the saved checkpoints (`evaluate.py --checkpoint
+runs/<run>/checkpoints/ep_XXXX.pt --out eval_epXXXX`).
 
 ### Training demand
 
@@ -215,6 +288,7 @@ agent - HAC/
     │   ├── rollout.py         LaneWorldModel: IDM, HDV residual, cyclist, CAV reference (Sec. 4.2-4.3)
     │   ├── planner.py         s_ref targets, predicted phases, upper lookahead (Sec. 4.1, 4.3, 4.5, 7.3)
     │   ├── data.py            ModelBuffer = B_model (Sec. 4.6)
+    │   ├── yields.py          pedestrian yield points, one rule for the planner and residual training
     │   └── training.py        K-step unrolled loss, validation, discharge check (Sec. 4.4)
     ├── env/
     │   ├── sumo_env.py        SUMO interface (subclass of the repo's SingleIntersection)
@@ -372,6 +446,19 @@ These are implementation choices; each is a config flag or a single place in the
     red line, are infeasible without any collision risk, so `cbf_infeasible_stop` is the one that
     marks a near-miss. Only the logging changed: a* and the rewards are as before. A run resumed
     from an older `train_log.csv` keeps its old columns.
+19. **Residual training uses the planner's yield points** (since 1 Dec 2026). B_model frames log
+    each road user's signal link, the signal state and the pedestrians waiting per crossing, and
+    every training window rebuilds the yield points with the planner's rule
+    (`world_model/yields.py`, shared by both). Before, training ran without yield points: an HDV
+    or cyclist that stopped for pedestrians in SUMO was braking the backbone could not explain,
+    and the residual (no pedestrian or turn input) learned it as an average slowdown that the
+    rollout then added on top of its explicit yield stop. Now an active yield point is a virtual
+    leader under green (`virt` = 1, red flag 0), so the residual corrects the rule rather than
+    replacing it, and what it still absorbs is what the rule cannot see at a decision either
+    (pedestrians who arrive later or finish crossing, turners already past the line). Inference
+    is unchanged. A `b_model.pt` logged before has no yield data; its windows still train without
+    yield points (`train.py` warns), so re-run Stage 0. Older `world_model.pt` files load, but
+    their residuals were fitted without yield points.
 
 ## Departures from the methodology
 
@@ -477,6 +564,112 @@ These are implementation choices; each is a config flag or a single place in the
    keeps n_j and d_j: the built-up delay tells the critic who has waited long. `"accumulated"`
    with `upper_reward_scale=0.001` restores the previous charging (add `switch_cost=500` for
    the previous phase-change cost).
+8. **CAVs go back to SUMO at the stop line (Sec. 3): `cav_release = "stop_line"`.** Sec. 3
+   controls a CAV until it is `L_exit` = 30 m past the line. In a 3-episode run from scratch
+   (1 Dec 2026, before this change) the lower policy learned to brake to a standstill on a green
+   light: at the line with an empty road, and inside the junction, where it asked for −5 m/s²
+   10 m past the line. CAVs standing in the junction block the cross traffic and the
+   pedestrians on the crosswalks. Every episode then ran to the 2700 s cap with 118–140
+   teleports. The lower entropy temperature fell from 0.2 to 0.018 within those 3 episodes, so
+   the policy had stopped exploring. Past the line the lower reward only weighs fuel against
+   the last 30 m of distance: driving out scores −4 to −19, standing until a teleport about
+   −25, too thin a margin for an early critic. With `"stop_line"` a CAV's lower episode ends
+   when its front bumper crosses the line: its last transition is terminal, with its observed
+   position and speed. SUMO then drives it with the human-driven cars' car following (same
+   vType), and the world model treats it as an HDV. `L_exit` still sets how long crossed road
+   users stay tracked (leaders, B_model). `"exit"` restores Sec. 3.
+9. **A maximum green, and no teleports in training: `max_green = 60`, `train_time_to_teleport = -1`.**
+   Sec. 5.3 masks only for the pedestrian minimum green and the minimum green. In a 15-episode
+   pilot (1 Dec 2026, with item 8) the upper SAC took over from the random-phase episodes at
+   episode 5 and then held the current phase in about 97% of its decisions: 6–29 phase changes
+   per episode instead of 54–150, 108–134 teleports, and every episode at the 2700 s cap.
+   SUMO teleports a vehicle that has waited 300 s, which removes it, and the delay it would
+   still add, from r_upper, so starving an approach looked cheap. Now:
+   - once the current phase has been green for `max_green` seconds (from the start of its
+     green, i.e. its walk), it is masked out and the upper level must change phase
+     (`PhaseTracker.maxed_out`; counted as `max_green_outs`). The repo's actuated program
+     allows 45 s plus a 5 s extension; the MPC has no such cap. 0 = no cap;
+   - training episodes run with `train_time_to_teleport = -1` (never), so a starved vehicle
+     keeps adding delay until it is served; jammed episodes then end at run_episode's cap
+     (900 + 1800 s). Evaluation, Stage 0 and the MPC recording keep `time_to_teleport = 300`,
+     like the MPC and actuated results they are compared with.
+
+   The same pilot crashed at episode 10 on a NaN r_upper (finite states) that had entered
+   B_upper. A non-finite upper transition is now dropped and counted (`upper_nonfinite_rows`),
+   as B_lower's are, and the first one's terms are printed.
+10. **A starvation charge in r_upper, and each lane's longest wait in S_upper: `wait_grace = 200`,
+    `wait_slope = 0.3`, `wait_cap = 30`, `upper_state_lane_wait = True`.** Sec. 7.1 charges every
+    lost second the same, however long the road user has already waited. The 300-episode run of
+    1–2 Dec 2026 (`runs/phase1`), played greedily as `evaluate.py` does, left the protected-left
+    phases unserved: on the medium-pedestrian test traffic (seed 30000) left links 13 and 27
+    stayed red for the first 940–965 s with 25 cars queued on link 27, and every test episode had
+    teleports (1–28). Sampling the phases instead of the argmax did not fix it (link 27 still red
+    for 787 s): the policy itself undervalued those phases. The MPC avoids this with `f_delay` in
+    its slower-scale objective (`Wv [f_throughput + f_dist/100 + 5 f_transit + f_delay/50] + ...`),
+    each vehicle's current waiting time while it is not through.
+
+    A first version copied that ratio: every road user's waiting time / 50 per second on top of
+    its delay. In a 15-episode pilot (2 Dec, `runs/pilot4_nossm`) it charged 4–5 times the delay
+    cost in jammed episodes and about twice in normal ones (a 60 s red already cost 2.2 times its
+    delay). An optimiser only needs the ratios between terms; the upper SAC was tuned for the old
+    size of r_upper. Its exploration collapsed (entropy ratio 0.15–0.21 against 0.39–0.43 the
+    night before), it held phases until `max_green` forced a change (6–21 forced changes per
+    episode against 0–1), its Q-values kept falling (−142 at episode 14 against −45, level), 3 of
+    episodes 11–14 still ran to the cap (0 the night before), and greedy replays of its
+    checkpoints left left links red for 1900–2700 s with 30–36 teleports per test episode.
+
+    The charge now targets starvation of a movement, not the number of waiting road users. Per
+    car lane j, the longest current wait w_j (SUMO `getWaitingTime` of its road users before the
+    line within `control_range`) costs `min(wait_slope · max(0, w_j − wait_grace), wait_cap)`
+    waiting road users' worth per second, on top of the delay, inside the vehicle share α
+    (`upper/reward.py wait_cost_rate`; `upper_cost_wait` in the log). `wait_grace` = 200 s is the
+    longest red a movement gets without being skipped: phases 0, 3, 4 and 7 cover every
+    movement, and the other three of them at `max_green` (60 s) plus their 5–10 s clearance add up
+    to 200–210 s. Below it nothing is added, so normal traffic is charged exactly its delay, the
+    reward the night run trained stably with. `wait_cap` = 30 (about one full 200 m lane of cars)
+    is reached at 300 s, `time_to_teleport` in evaluation: one starved lane then adds about as
+    much per option as the whole usual r_upper, and a total gridlock (all 12 lanes capped) at most
+    about doubles the delay cost. S_upper had each lane's mean delay only, which hides one long
+    wait among fresh arrivals, so each car lane's longest wait (min(w_j / 300, 3)) is appended; the
+    world model's predicted states advance it as the waiting pedestrians: 0 for a lane the
+    predicted phase serves, the option's length longer otherwise. `veh_wait_max`, the longest wait
+    in the episode, shows starvation directly. The predicted cost of `upper_lookahead` leaves the
+    charge out (a warning says so). The S_upper size changes, so MPC warm-start recordings made
+    before 2 Dec need `upper_state_lane_wait = False`. `wait_slope = 0` and
+    `upper_state_lane_wait = False` restore Sec. 7.1.
+11. **A standstill charge in the lower reward: `w_stand = 0.2`.** In the same run, the second
+    car of a queue waiting at a red stood a median 3.5 m (petrol) and 2.6 m (EV) behind the
+    first, against SUMO's 2.0 m, and 3–11 m in the cases seen in the GUI. Cars further back
+    closed up to 2.0 m. The policy stopped short on the approach and, standing, kept asking to
+    brake although the window-end target was 3–4 m ahead. Under red, moving up earns nothing
+    (the red-meter credit pays the same metres the green would) and costs fuel (about 0.5 mL,
+    ≈2 reward units for a petrol car, 3 m), while the window-end charge for 3 m short is only
+    w_g · 3² = 0.45. Teleports of the queue head on the starved lefts added some of these gaps:
+    the next car became first 8 m back and crept up alone. Now a CAV standing (below `v_stand`)
+    without right-of-way pays `w_stand · dt · excess` each step, where excess is the room
+    beyond what a stopped queue needs: past `d_0` behind its leader, or past `stand_line_gap`
+    = 1 m (SUMO's stop position at a red) before the line, whichever is smaller, minus
+    `stand_tol`, at most `stand_cap` (`lower/reward.py standstill_excess`). Moving CAVs pay
+    nothing, so the trade-off between fuel and the reference while driving is untouched, and
+    stopping in the right place on the approach costs no extra fuel. Raising w_g instead would
+    have pulled all driving towards the reference. Logged: `r_lower_standstill_sum`, and with
+    any `w_stand` the share of standing-at-red steps with room to spare (`stand_gap_share`) and
+    the mean room (`mean_stand_excess`). 0 = Sec. 7.2.
+12. **No SSM conflict device in training episodes: `train_ssm = False`.** The repo's route
+    generator puts SUMO's SSM device (TTC, DRAC, PET, BR, SGAP, TGAP, PPET, MDRAC) on every
+    vType, and while a jam stands it keeps every nearby pair's data in memory, inside the HAC's
+    process with libsumo. Episode 9's traffic with all signals red grew SUMO from 0.2 to 19 GB in
+    900 s, and stayed at 0.1 GB without the device (`runs/_analysis/ssm_memtest.py`). On 2 Dec
+    2026 a jammed early training episode (episode 9 of a pilot with items 10 and 11) took the
+    trainer past 52 GB: the PC froze twice, then a memory cap stopped the run. Last night's run
+    had the same growth (32 GB in its first jammed episode, 49.6 GB at its peak) without
+    reaching the limit. Training logs the conflict counts but learns nothing from them, so
+    training route files now have the device stripped (`sumo_env.strip_ssm`), and
+    `bike_veh_conflicts` / `veh_veh_conflicts` are nan in `train_log.csv` (right-turn conflicts
+    are counted without the device). The vehicles drive the same either way: a re-run without
+    the device matched the pilot's episodes exactly. Evaluation, Stage 0 and the MPC recording
+    keep the device, so their conflict counts stay comparable with the MPC and actuated results.
+    `train_ssm = True` restores it.
 
 ## Known limitations
 
@@ -516,7 +709,7 @@ These are implementation choices; each is a config flag or a single place in the
   excluded from `red_light_violations`. Use `--set time_to_teleport=-1` to disable.
 - **Pedestrian yield in the rollout** is approximate: a virtual stop at the first internal
   segment of a permitted turn while the conflicting crossing is green and had waiting
-  pedestrians at the decision.
+  pedestrians at the decision. Residual training applies the same rule (Decision 19).
 - **Weights and scales marked TUNE** in `hac_config.py` (w_e, λ_safe, w_g, `switch_cost`, the upper
   reward scale, γ_c) need the sweeps described in Sec. 7.2.
 - **Throughput.** Every vehicle is queried through individual TraCI calls; TraCI

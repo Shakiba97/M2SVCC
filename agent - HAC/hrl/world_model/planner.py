@@ -16,6 +16,7 @@ import torch
 
 from ..upper.signal_plan import GREEN
 from .rollout import BIG, TYPE_BIKE, TYPE_CAV, TYPE_HDV, LaneState
+from .yields import yield_points
 
 
 class WorldModelPlanner:
@@ -44,10 +45,12 @@ class WorldModelPlanner:
         valid = np.zeros((B, N), bool)
         links = np.full((B, N), -1, np.int64)
         where = {}
+        cav_past_line = self.cfg.cav_release == "exit"   # else a crossed CAV is SUMO-driven: an HDV here
         for b, order in enumerate(rows):
             for n, i in enumerate(order):
                 x[b, n], v[b, n], L[b, n], delay[b, n] = obs["x"][i], obs["v"][i], obs["L"][i], obs["delay"][i]
-                vt[b, n] = TYPE_CAV if obs["is_cav"][i] else (TYPE_BIKE if obs["is_bike"][i] else TYPE_HDV)
+                rl_cav = obs["is_cav"][i] and (obs["x"][i] < 0 or cav_past_line)
+                vt[b, n] = TYPE_CAV if rl_cav else (TYPE_BIKE if obs["is_bike"][i] else TYPE_HDV)
                 valid[b, n] = True
                 links[b, n] = obs["link"][i] if obs["x"][i] < 0 else -1
                 where[obs["ids"][i]] = (b, n)
@@ -62,19 +65,10 @@ class WorldModelPlanner:
         codes[:, links < 0] = GREEN
         return torch.from_numpy(codes)
 
-    def _yield(self, timeline, links, codes, ped_counts):
-        """Virtual stop at the conflict crossing for permitted turns while pedestrians use it."""
-        T = len(timeline)
-        ya = np.zeros((T,) + links.shape, bool)
-        yx = np.full(links.shape, BIG, np.float32)
-        for (b, n), lk in np.ndenumerate(links):
-            c = self.plan.link_conflict_crossing.get(int(lk)) if lk >= 0 else None
-            if c is None or ped_counts.get(c, 0) == 0:
-                continue
-            yx[b, n] = self.plan.link_via_length.get(int(lk), 0.0)
-            cl = self.plan.crossing_link[c]
-            for t, idx in enumerate(timeline):
-                ya[t, b, n] = self.plan.all_states[idx][cl] in "Gg" and codes[t, b, n] == GREEN
+    def _yield(self, timeline, links, ped_counts):
+        """Pedestrian yield points along a state-index timeline (world_model/yields.py, the rule
+        residual training uses too)."""
+        ya, yx = yield_points(self.plan, links, [self.plan.all_states[i] for i in timeline], ped_counts)
         return torch.from_numpy(ya), torch.from_numpy(yx)
 
     def _green_start(self, codes, st):
@@ -97,12 +91,19 @@ class WorldModelPlanner:
                         torch.full((st.x.shape[0],), float("nan")))
         return q, n, d, v
 
-    def _predicted_upper(self, st, tracker, ped_counts, ped_delays):
+    def _predicted_upper(self, st, tracker, ped_counts, ped_delays, lane_wait=None):
         J = len(self.plan.lane_ids)
         q, n, d, v = self._row_stats(st)
         v = torch.nan_to_num(v[:J], nan=self.cfg.v_max)
         return self._upper_state(tracker, q[:J].numpy(), n[:J].numpy(), d[:J].numpy(), v.numpy(), ped_counts,
-                                 ped_delays, q[J:].numpy(), n[J:].numpy(), d[J:].numpy())
+                                 ped_delays, q[J:].numpy(), n[J:].numpy(), d[J:].numpy(), lane_wait=lane_wait)
+
+    def _advance_lane_wait(self, lane_wait, k, schedule):
+        """Each car lane's longest wait at the end of an option, as for the waiting pedestrians: 0
+        for a lane phase k serves, the option's length longer elsewhere (arrivals not predicted)."""
+        if lane_wait is None:
+            lane_wait = np.zeros(len(self.plan.lane_ids))
+        return np.where(self.plan.A[k] > 0, 0.0, np.asarray(lane_wait, float) + len(schedule) * self.cfg.dt)
 
     def _ped_wait_seconds(self, schedule, crossing):
         """Seconds of a schedule before crossing gets its walk (all of it if it never does): how
@@ -134,6 +135,7 @@ class WorldModelPlanner:
         if self.cfg.H_w <= 1:
             return seq
         tracker, peds, delays = self._advance_prediction(self.tracker, ped_counts, ped_delays, k1, sched1, n_clear1)
+        lw = self._advance_lane_wait(getattr(self, "_lane_wait", None), k1, sched1)
         state, prev = st, k1
         for _ in range(2, self.cfg.H_w + 1):
             if self.phase_prediction == "hold":
@@ -141,13 +143,14 @@ class WorldModelPlanner:
             else:
                 timeline = seq[-1][1]
                 codes = self._codes(timeline, links)
-                ya, yx = self._yield(timeline, links, codes.numpy(), peds)
+                ya, yx = self._yield(timeline, links, peds)
                 _, _, state = self.wm.rollout(state, codes, ya, yx, self._green_start(codes, state), use_glosa=False)
-                k = self.upper.act(self._predicted_upper(state, tracker, peds, delays), tracker.mask(),
+                k = self.upper.act(self._predicted_upper(state, tracker, peds, delays, lw), tracker.mask(),
                                    deterministic=True)
             sched, n_clear = self.plan.option_schedule(prev, k, self.n_window)
             seq.append((k, sched, n_clear))
             tracker, peds, delays = self._advance_prediction(tracker, peds, delays, k, sched, n_clear)
+            lw = self._advance_lane_wait(lw, k, sched)
             prev = k
         return seq
 
@@ -156,8 +159,13 @@ class WorldModelPlanner:
         """For every zone CAV before the stop line: s_ref, its predicted position at option end,
         and red_cap, the meters the reference drives in the option without right-of-way (in
         red_regime: red, or a yellow it could stop for when it started; lower/reward.py
-        red_distance_credit)."""
+        red_distance_credit).
+
+        Also sets self.wm_pred (None when there is no rollout) for the training log: every HDV's
+        and cyclist's predicted x at the option's end and each car lane's predicted halting
+        count then, scored against SUMO when the option ends (hac_loop._score_wm_prediction)."""
         targets, red_caps = {}, {}
+        self.wm_pred = None
         cav_before = [i for i in zone if obs["x"][i] < 0]
         if not cav_before:
             return targets, red_caps
@@ -165,14 +173,27 @@ class WorldModelPlanner:
         seq = self._plan_sequence(st, links, ped_counts, ped_delays, k1, sched1, n_clear1)
         timeline = [idx for _, sched, _ in seq for idx in sched]
         codes = self._codes(timeline, links)
-        ya, yx = self._yield(timeline, links, codes.numpy(), ped_counts)
+        ya, yx = self._yield(timeline, links, ped_counts)
         xs, vs, _ = self.wm.rollout(st, codes, ya, yx, self._green_start(codes, st), use_glosa=True)
         T1 = len(sched1)
         red_moved = self.wm.red_distance(st, xs, vs, codes, T1)              # [B, N]
         for i in cav_before:
             b, n = where[obs["ids"][i]]
-            targets[obs["ids"][i]] = float(obs["odo"][i] + (xs[T1, b, n] - st.x[b, n]))
-            red_caps[obs["ids"][i]] = float(red_moved[b, n])
+            s_ref = float(obs["odo"][i] + (xs[T1, b, n] - st.x[b, n]))
+            cap = float(red_moved[b, n])
+            # A non-finite target would make the CAV's S_lower, and so its action, NaN (and the
+            # command a stop). Such a CAV gets no target this option (u_goal = 0), as one the
+            # world model does not cover. self.stats is the controller's (counted in the log).
+            if not (np.isfinite(s_ref) and np.isfinite(cap)):
+                self.stats["wm_nonfinite_targets"] = self.stats.get("wm_nonfinite_targets", 0) + 1
+                continue
+            targets[obs["ids"][i]] = s_ref
+            red_caps[obs["ids"][i]] = cap
+        x_end, v_end = xs[T1], vs[T1]
+        halting = (st.valid & (x_end < 0) & (v_end < 0.1)).sum(1)[:len(self.plan.lane_ids)]
+        self.wm_pred = {"x": {vid: (float(x_end[b, n]), int(st.vtype[b, n])) for vid, (b, n) in where.items()
+                              if int(st.vtype[b, n]) != TYPE_CAV},
+                        "halting": halting.numpy().astype(float)}
         return targets, red_caps
 
     @torch.no_grad()
@@ -183,10 +204,11 @@ class WorldModelPlanner:
         for k in np.flatnonzero(mask):
             sched, n_clear = self.plan.option_schedule(self.tracker.k, int(k), self.n_window)
             codes = self._codes(sched, links)
-            ya, yx = self._yield(sched, links, codes.numpy(), ped_counts)
+            ya, yx = self._yield(sched, links, ped_counts)
             xs, vs, end = self.wm.rollout(st, codes, ya, yx, self._green_start(codes, st), use_glosa=True)
             tr, peds, delays = self._advance_prediction(self.tracker, ped_counts, ped_delays, int(k), sched, n_clear)
-            s_next = self._predicted_upper(end, tr, peds, delays)
+            lw = self._advance_lane_wait(getattr(self, "_lane_wait", None), int(k), sched)
+            s_next = self._predicted_upper(end, tr, peds, delays, lw)
             d = len(sched) * self.cfg.dt
             J = len(self.plan.lane_ids)
             if self.cfg.upper_delay_charge == "new":     # delay gained during the option

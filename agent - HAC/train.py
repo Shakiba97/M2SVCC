@@ -8,9 +8,11 @@ MPC warm start of the upper level (record_mpc_upper.py, pretrain_upper_from_mpc.
     python train.py --run-name phase1 --init-upper runs/phase1/upper_mpc_init.pt
 
 Writes runs/<run>/train_log.csv, checkpoints/ep_XXXX.pt, latest.pt and per-episode
-results files in the repo's format under runs/<run>/results/.
+results files in the repo's format under runs/<run>/results/, and wm_validation.jsonl (the
+full world-model check of every episode; README "Training log" lists the columns).
 """
 import csv
+import json
 import os
 import time
 
@@ -19,7 +21,7 @@ import torch
 from common_cli import parser, setup
 from hrl.runner import build_agents, episode_demand, episode_seed, load_checkpoint, run_episode, save_checkpoint
 from hrl.world_model.data import ModelBuffer
-from hrl.world_model.training import train_residuals
+from hrl.world_model.training import train_residuals, validate
 
 LOG_FIELDS = ["episode", "seed", "ped_gamma", "bike_gamma", "sim_steps", "wall_s", "veh_waiting_time", "veh_time_loss",
               "ped_time_loss", "bike_time_loss", "bike_waiting_time", "queue_m", "bike_queue_m", "rt_conflicts",
@@ -34,7 +36,52 @@ LOG_FIELDS = ["episode", "seed", "ped_gamma", "bike_gamma", "sim_steps", "wall_s
               "nonfinite_transitions", "veh_trips_completed", "bike_trips_completed", "demand_cell", "demand_veh_peak",
               "demand_ped_gamma", "demand_bike_gamma", "demand_veh_pattern", "demand_ped_pattern", "demand_bike_pattern",
               "demand_veh_busiest", "demand_veh_total", "demand_veh_capped", "red_credit_sum", "red_uncredited_sum",
-              "shaping_sum"]  ## columns of train_log.csv  (one row per episode)
+              "shaping_sum",
+              # CBF reliance: count, correction size (per CAV-step, per intervention, per barrier),
+              # material interventions, barrier margins of the observed states, driving quality
+              "cbf_interventions", "cbf_corr_per_step", "cbf_corr_per_intervention", "cbf_corr_per_intervention_red",
+              "cbf_corr_per_intervention_green", "cbf_corr_per_intervention_stop", "cbf_rate_gt01", "cbf_rate_gt05",
+              "cbf_corr2_sum", "h_green_neg_rate", "h_green_neg_depth_mean", "red_cannot_stop_rate", "dilemma_commits",
+              "hard_brake_rate", "jerk_abs_mean",
+              # lower level: reward per CAV-step and by term, targets, raw actions, SAC diagnostics
+              "r_lower_per_step", "r_lower_energy_sum", "r_lower_distance_sum", "r_lower_intervention_sum",
+              "r_lower_headway_sum", "r_lower_goal_sum", "r_lower_standstill_sum", "r_lower_intervention_share",
+              "goal_reached_share", "mean_goal_overshoot", "stand_gap_share", "mean_stand_excess", "a_raw_mean", "a_raw_std", "a_raw_saturation", "lower_random_steps",
+              "lower_pi_loss", "lower_q_mean", "lower_entropy", "lower_updates",
+              # upper level: reward by term, weights, how phases were chosen, SAC diagnostics
+              "upper_cost_veh", "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "veh_wait_max",
+              "upper_switch_penalty", "upper_cbf_penalty",
+              "weight_veh", "weight_ped", "weight_bike", "decisions_policy", "decisions_random", "upper_pi_loss",
+              "upper_q_mean", "upper_entropy_ratio", "upper_updates", "max_green_outs", "upper_nonfinite_rows", "wm_nonfinite_targets",
+              # world model: online error at each option's end, and the episode's held-out check
+              "wm_online_hdv_pos_rmse", "wm_online_hdv_pos_bias", "wm_online_bike_pos_rmse", "wm_online_bike_pos_bias",
+              "wm_online_queue_mae", "wm_online_queue_bias", "wm_pred_options", "wm_val_hdv_pos_rmse_5s",
+              "wm_val_hdv_pos_rmse_10s", "wm_val_hdv_pos_rmse_15s", "wm_val_hdv_speed_rmse_10s",
+              "wm_val_hdv_pos_rmse_10s_backbone", "wm_val_bike_pos_rmse_10s", "wm_val_bike_pos_rmse_10s_backbone",
+              "wm_val_discharge_events", "wm_val_discharge_sumo", "wm_val_discharge_model", "wm_val_s",
+              # traffic: tails and CAV vs HDV from tripinfo, energy
+              "veh_time_loss_p95", "veh_time_loss_max", "bike_time_loss_p95", "bike_time_loss_max", "ped_time_loss_p95",
+              "ped_time_loss_max", "ped_wait_max", "cav_trips", "hdv_trips", "cav_time_loss", "hdv_time_loss",
+              "cav_stops", "hdv_stops", "fuel_hdv_mg", "power_cav_kws",
+              # compute time per decision (phase choice + world-model targets) and per lower step
+              "upper_decision_ms_mean", "upper_decision_ms_max", "lower_act_ms_mean", "lower_act_ms_max",
+              ]  ## columns of train_log.csv  (one row per episode)
+
+
+def wm_validation_columns(report):
+    """Flatten validate()'s report into wm_val_* columns: <group>_<pos|speed>_rmse_<horizon>, with
+    "_backbone" for the IDM backbone alone, and the queue-discharge check (veh/h per lane)."""
+    cols = {}
+    for mode, suffix in (("backbone+residual", ""), ("backbone", "_backbone")):
+        for group, by_h in report.get(mode, {}).items():
+            for h, m in by_h.items():
+                cols[f"wm_val_{group}_pos_rmse_{h}{suffix}"] = m["pos_rmse"]
+                cols[f"wm_val_{group}_speed_rmse_{h}{suffix}"] = m["speed_rmse"]
+    d = report.get("discharge", {})
+    cols["wm_val_discharge_events"] = d.get("events", 0)
+    cols["wm_val_discharge_sumo"] = d.get("sumo_veh_per_h", float("nan"))
+    cols["wm_val_discharge_model"] = d.get("model_veh_per_h", float("nan"))
+    return cols
 
 
 def main():
@@ -98,10 +145,15 @@ def main():
     cfg.save(os.path.join(run_dir, "config.json"))
 
     ### add the world model trajectories to the buffer ( the world model will be keeping fine-tuned during training and this would be their first set of data in the replay buffer for them)
-    model_buffer = ModelBuffer(cfg.wm_buffer_episodes) ### creates an empty store for world-model training data
+    model_buffer = ModelBuffer(cfg.wm_buffer_episodes, plan=plan) ### creates an empty store for world-model training data
     b_model_path = os.path.join(run_dir, "b_model.pt") ### the trajectory data generated at stage 0
     if os.path.exists(b_model_path):
         model_buffer.episodes = torch.load(b_model_path, weights_only=False)[-cfg.wm_buffer_episodes:]
+        old = model_buffer.frames_without_yield_data()
+        if old:
+            print(f"WARNING: {old} of {model_buffer.n_frames()} B_model frames in {b_model_path} have no pedestrian "
+                  "yield data; their windows train the residuals without yield points (re-run "
+                  "stage0_world_model.py to rebuild b_model.pt)")
 
     ### open the log
     log_path = os.path.join(run_dir, "train_log.csv")
@@ -112,6 +164,9 @@ def main():
             fields = next(csv.reader(f), None) or LOG_FIELDS
         if fields != LOG_FIELDS:
             print(f"{log_path}: resuming with its existing columns; columns added since are not logged")
+    val_path = os.path.join(run_dir, "wm_validation.jsonl")
+    if new_log and os.path.exists(val_path):
+        os.remove(val_path)      # a new run starts its world-model checks afresh, as its log
     with open(log_path, "w" if new_log else "a", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=fields, extrasaction="ignore")
         if new_log:
@@ -128,8 +183,20 @@ def main():
             ### stats = a Python dictionary holding one episode's summary numbers: delays, fuel, safety counts, reward totals, losses and so on. It's built in three layers while the episode runs and just after it ends. train.py then writes it as one row of train_log.csv and prints a few of its values.
             stats = run_episode(cfg, run_dir, "train", seed, ped, lower=lower, upper=upper, world_model=wm,
                                 training=True, episode=ep, model_buffer=model_buffer, bike_gamma=bike,
-                                demand=demand)
-            
+                                demand=demand, time_to_teleport=cfg.train_time_to_teleport, ssm=cfg.train_ssm)
+
+            # World-model check, test-then-train: this episode's frames (the newest B_model
+            # episode) before the model is fine-tuned on them, so held-out traffic under the
+            # current policy. Key numbers in the log, the full report in wm_validation.jsonl.
+            t_val = time.time()
+            held = ModelBuffer(plan=plan)
+            held.episodes = model_buffer.episodes[-1:]
+            report = validate(wm, held)
+            stats.update(wm_validation_columns(report))
+            stats["wm_val_s"] = round(time.time() - t_val, 1)
+            with open(val_path, "a") as vf:
+                vf.write(json.dumps({"episode": ep, **report}) + "\n")
+
             # World-model fine-tuning on B_model (Sec. 6.3), N_model-spaced steps of this episode.
             n_wm = cfg.wm_finetune_steps * max(1, stats["sim_steps"] // cfg.wm_finetune_every)
             hist = train_residuals(wm, model_buffer, cfg, n_wm, log_every=0, printer=lambda *_: None)
@@ -145,6 +212,8 @@ def main():
             print(f"ep {ep:4d} seed {seed} {dem}: veh TL "
                   f"{stats['veh_time_loss']:.1f}s  ped TL {stats['ped_time_loss']:.1f}s  bike TL "
                   f"{stats['bike_time_loss']:.1f}s  fuel {stats['fuel_cav_mg']:.1f}  CBF {stats['cbf_intervention_rate']:.2%}"
+                  f" ({stats['cbf_corr_per_intervention']:.2f} m/s2)  a_raw {stats['a_raw_mean']:+.2f}"
+                  f" sat {stats['a_raw_saturation']:.0%}  WM 10s {stats.get('wm_val_hdv_pos_rmse_10s', float('nan')):.2f} m"
                   f"  red viol {stats['red_light_violations']}  coll {stats['collisions']}  ({stats['wall_s']}s)")
 
             save_checkpoint(latest, lower, upper, wm, cfg, ep, scenario)

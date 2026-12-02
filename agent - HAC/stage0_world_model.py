@@ -28,7 +28,7 @@ def main():
     plan, _, _, wm = build_agents(cfg)
     program = stage0_program(cfg)
     print(f"[stage 0] signal set-up {plan.scenario.name}: baseline program {program}")
-    buffer = ModelBuffer(max_episodes=args.episodes)
+    buffer = ModelBuffer(max_episodes=args.episodes, plan=plan)
     for ep in range(args.episodes):
         seed = episode_seed(cfg, "stage0", ep)
         ped, bike, demand = episode_demand(cfg, "stage0", ep)
@@ -39,7 +39,7 @@ def main():
 
     # Hold out the last episode for validation when there is more than one.
     if len(buffer.episodes) > 1:
-        held = ModelBuffer()
+        held = ModelBuffer(plan=plan)
         held.episodes = [buffer.episodes.pop()]
     else:
         held = buffer

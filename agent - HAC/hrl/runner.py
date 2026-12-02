@@ -119,7 +119,7 @@ def _demand_tag(demand):
 def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None, world_model=None,
                 training=False, episode=0, model_buffer=None, program="hrl", results_dir=None,
                 max_extra_seconds=1800, printer=print, teacher_factory=None, record_upper=False,
-                bike_gamma=None, demand=None, drive_cavs=True):
+                bike_gamma=None, demand=None, drive_cavs=True, time_to_teleport=None, ssm=True):
     """demand: a hrl/env/demand.py Demand replacing the repo generator's traffic (ped_gamma and
     bike_gamma then only label the results file; pass the demand's repo-equivalent rates).
     program: "hrl" (the HAC), "actuated" (the repo's actuated program, Concurrent only) or
@@ -127,11 +127,13 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
     teacher_factory(paras, env), called once SUMO runs, returns an upper-level teacher that
     picks the phases (record_mpc_upper.py). record_upper returns the upper transitions in
     stats["upper_rows"]. drive_cavs False leaves the CAVs to SUMO's car following, like the
-    human-driven cars (record_mpc_upper.py --cav-driving sumo)."""
+    human-driven cars (record_mpc_upper.py --cav-driving sumo). time_to_teleport: None uses
+    cfg.time_to_teleport; train.py passes cfg.train_time_to_teleport. ssm False runs without SUMO's
+    SSM conflict device (train.py passes cfg.train_ssm)."""
     from .env.baseline import CyclicBaseline
     paras = make_paras(cfg, seed, ped_gamma, bike_gamma)
     env = HRLIntersection(paras, cfg, run_dir, label, demand=demand)
-    env.start(program)
+    env.start(program, time_to_teleport=time_to_teleport, ssm=ssm)
     ctrl = teacher = None
     baseline = CyclicBaseline(env.plan, cfg.dt) if program == "cyclic" else None
     if program == "hrl":
@@ -154,7 +156,8 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
                 if model_buffer is not None:
                     obs = env.observe()
                     model_buffer.add_frame(obs["ids"], obs["lane"], obs["x"], obs["v"], obs["L"],
-                                           env.frame_types(obs), obs["code"], obs["delay"])
+                                           env.frame_types(obs), obs["code"], obs["delay"], link=obs["link"],
+                                           state=obs["state_string"], peds=env.pedestrian_stats(network_state)[0])
             env.calculate_extra_metrics()
             env.simulation_step()
             step += 1
@@ -182,6 +185,7 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
         extra["HAC demand"] = demand.info
         stats.update({f"demand_{k}": v for k, v in demand.info.items()})
     env.write_results(path, extra=extra)
+    stats.update(trip_distribution(env.trip_file, env.cav_ids))
     stats.update({
         "seed": seed, "ped_gamma": ped_gamma,
         "bike_gamma": paras["poisson_gamma_bike"], "sim_steps": step,
@@ -192,9 +196,62 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
         "rt_conflicts": env.right_turn_conflicts_measure(), "bike_veh_conflicts": env.bike_veh_conflicts,
         "veh_veh_conflicts": env.veh_veh_conflicts,
         "fuel_cav_mg": env.fuel_total_cav_external_model / max(len(paras["veh_id_with_ev"]["cav_ice"]), 1),
+        # per vehicle, as the results file's lines (write_results)
+        "fuel_hdv_mg": env.fuel_total_hdv_external_model / max(len(paras["veh_id_with_ev"]["hdv_ice"]), 1),
+        "power_cav_kws": env.power_total_cav_external_model / max(len(paras["veh_id_with_ev"]["cav_ev"]), 1),
         "results_file": path,
     })
     return stats
+
+
+def trip_distribution(trip_file, cav_ids):
+    """Spreads behind the repo's trip averages, from an episode's tripinfo file: time-loss tails
+    (95th percentile, max) per mode, the longest pedestrian wait, and CAVs vs HDVs (mean time
+    loss and stops, a stop being SUMO's waitingCount: a fall below 0.1 m/s).
+
+    As in the repo's get_average_delay_endtime: only finished trips (a capped, jammed episode
+    leaves its worst ones out), cyclists told by "bike" in their id, pedestrian time loss from
+    the walk stage. Every training episode writes the same tripinfo_train.xml, so these are
+    computed per episode here; nan where a group has no finished trip."""
+    import xml.etree.ElementTree as ET
+
+    import numpy as np
+    try:
+        root = ET.parse(trip_file).getroot()
+    except (OSError, ET.ParseError):
+        return {}
+    cav_ids = set(cav_ids)
+    tl = {"cav": [], "hdv": [], "bike": [], "ped": []}
+    stops = {"cav": [], "hdv": []}
+    ped_wait = []
+    for e in root:
+        if e.tag == "tripinfo":
+            vid = e.get("id")
+            g = "bike" if "bike" in vid else ("cav" if vid in cav_ids else "hdv")
+            tl[g].append(float(e.get("timeLoss")))
+            if g != "bike":
+                stops[g].append(float(e.get("waitingCount")))
+        elif e.tag == "personinfo":
+            walk = e.find("walk")
+            tl["ped"].append(float((walk if walk is not None else e).get("timeLoss")))
+            ped_wait.append(float(e.get("waitingTime", "nan")))
+
+    def stat(fn, values):
+        return float(fn(values)) if values else float("nan")
+
+    def p95(values):
+        return np.percentile(values, 95)
+
+    veh = tl["cav"] + tl["hdv"]
+    out = {"veh_time_loss_p95": stat(p95, veh), "veh_time_loss_max": stat(max, veh),
+           "bike_time_loss_p95": stat(p95, tl["bike"]), "bike_time_loss_max": stat(max, tl["bike"]),
+           "ped_time_loss_p95": stat(p95, tl["ped"]), "ped_time_loss_max": stat(max, tl["ped"]),
+           "ped_wait_max": stat(max, ped_wait)}
+    for g in ("cav", "hdv"):
+        out[f"{g}_trips"] = len(tl[g])
+        out[f"{g}_time_loss"] = stat(np.mean, tl[g])
+        out[f"{g}_stops"] = stat(np.mean, stops[g])
+    return out
 
 
 def stage0_program(cfg):
