@@ -30,15 +30,30 @@ def standstill_excess(cfg, *, gated, v_next, gap_next, has_lead_next, d_stop_nex
     return np.where(standing, excess, 0.0)
 
 
+def packed_room(cfg, *, gap, has_lead, d_stop):
+    """Metres to the packed position of a queue at a red (>= 0): d_0 behind the leader, or
+    stand_line_gap before the stop line, whichever is nearer (cfg.w_close)."""
+    gap_room = np.where(has_lead, np.asarray(gap, float) - cfg.d_0, np.inf)
+    return np.maximum(0.0, np.minimum(gap_room, np.asarray(d_stop, float) - cfg.stand_line_gap))
+
+
+def closing_metres(cfg, *, gated, v, dist, room):
+    """Metres driven towards the packed position (room at the start of the step) without right-of-way
+    and slower than v_close at the start of the step; the rest of the step's metres are not counted."""
+    ok = ~np.asarray(gated, bool) & (np.asarray(v, float) < cfg.v_close)
+    return np.where(ok, np.minimum(np.maximum(np.asarray(dist, float), 0.0), np.maximum(np.asarray(room, float), 0.0)), 0.0)
+
+
 def lower_step_reward(cfg, *, is_ev, v, a, dist, gated, a_raw, a_star, gap_next, v_next, has_lead_next,
-                      d_stop_next=None):
+                      d_stop_next=None, room=None):
     """Per-step lower reward without the window-end terms (Sec. 7.2). Arrays over CAVs.
 
     The distance term m_t pays only meters driven with right-of-way (gated); with
     red_distance_credit on, the others are paid at the window end, up to the reference's.
     With d_stop_next (distance to the stop line after the step) and w_stand > 0, standing
     without right-of-way short of where a stopped queue needs to be is charged
-    (standstill_excess; README Departures).
+    (standstill_excess); with room (packed_room at the start of the step) and w_close > 0, the metres
+    closing the queue without right-of-way at low speed are paid (closing_metres; README Departures 11).
     """
     dt = cfg.dt
     energy = np.where(is_ev, cfg.w_e * ev_power_kw(v, a) * dt, cfg.w_f * ice_fuel_rate(v, a) * dt)
@@ -50,9 +65,12 @@ def lower_step_reward(cfg, *, is_ev, v, a, dist, gated, a_raw, a_star, gap_next,
     if cfg.w_stand > 0 and d_stop_next is not None:
         standstill = cfg.w_stand * dt * standstill_excess(cfg, gated=gated, v_next=v_next, gap_next=gap_next,
                                                           has_lead_next=has_lead_next, d_stop_next=d_stop_next)
-    total = -energy + distance - intervention - headway - standstill
+    closing = np.zeros(np.shape(v))
+    if cfg.w_close > 0 and room is not None:
+        closing = cfg.w_close * closing_metres(cfg, gated=gated, v=v, dist=dist, room=room)
+    total = -energy + distance - intervention - headway - standstill + closing
     parts = {"energy": energy, "distance": distance, "intervention": intervention, "headway": headway,
-             "standstill": standstill}
+             "standstill": standstill, "closing": closing}
     return total, parts
 
 

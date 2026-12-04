@@ -633,8 +633,8 @@ These are implementation choices; each is a config flag or a single place in the
     wait among fresh arrivals, so each car lane's longest wait (min(w_j / 300, 3)) is appended; the
     world model's predicted states advance it as the waiting pedestrians: 0 for a lane the
     predicted phase serves, the option's length longer otherwise. `veh_wait_max`, the longest wait
-    in the episode, shows starvation directly. The predicted cost of `upper_lookahead` leaves the
-    charge out (a warning says so). The S_upper size changes, so MPC warm-start recordings made
+    in the episode, shows starvation directly. `upper_lookahead` predicts the charge of each
+    candidate option from those predicted lane waits. The S_upper size changes, so MPC warm-start recordings made
     before 2 Dec need `upper_state_lane_wait = False`. `wait_slope = 0` and
     `upper_state_lane_wait = False` restore Sec. 7.1.
 11. **A standstill charge in the lower reward: `w_stand = 0.2`.** In the same run, the second
@@ -655,6 +655,23 @@ These are implementation choices; each is a config flag or a single place in the
     have pulled all driving towards the reference. Logged: `r_lower_standstill_sum`, and with
     any `w_stand` the share of standing-at-red steps with room to spare (`stand_gap_share`) and
     the mean room (`mean_stand_excess`). 0 = Sec. 7.2.
+
+    The 300-episode run with this charge (2 Dec, `runs/phase2`) still left the gaps: 90–93% of
+    them were there the moment the car stopped, and standing with room the policy asked to brake in
+    77–85% of the steps. Two reasons. Under red no metre is paid, so stopping short costs nearly
+    nothing; the MPC instead rewards every car's progress (`f_dist`) up to the stop line and the
+    spacing limit, and sends forward speeds that SUMO stops at minGap / 1 m before the line. And the
+    lower policy stopped exploring: with `lower_target_entropy = −1` in acceleration units its spread
+    was about ±0.09 m/s² after 5 episodes (α 0.20 → 0.01), so a stopped car never tried moving up.
+    Now (2 Dec, for the next run):
+    - **closing pay** `w_close = 1`: without right-of-way and below `v_close` = 2 m/s at the start of
+      the step, the metres towards the packed position (d_0 behind the leader, or `stand_line_gap`
+      before the line, whichever is nearer) earn 1 each at once, like a metre with right-of-way;
+      metres past it earn nothing (`lower/reward.py packed_room`, `closing_metres`;
+      `r_lower_closing_sum`). Only at low speed, so the approach at speed stays a fuel / reference
+      trade-off (paying every metre towards a red would reward rushing to the queue). Those metres
+      leave the window-end red credit, so nothing is paid twice. 0 = off;
+    - **`lower_target_entropy = 0.5`** (about ±0.4 m/s²), training only.
 12. **No SSM conflict device in training episodes: `train_ssm = False`.** The repo's route
     generator puts SUMO's SSM device (TTC, DRAC, PET, BR, SGAP, TGAP, PPET, MDRAC) on every
     vType, and while a jam stands it keeps every nearby pair's data in memory, inside the HAC's
@@ -670,6 +687,63 @@ These are implementation choices; each is a config flag or a single place in the
     the device matched the pilot's episodes exactly. Evaluation, Stage 0 and the MPC recording
     keep the device, so their conflict counts stay comparable with the MPC and actuated results.
     `train_ssm = True` restores it.
+13. **The repo's own traffic in a third of the training episodes: `train_repo_every = 3`,
+    `train_repo_veh_scale = (0.7, 1.5)`.** The phase that serves one approach's through and left
+    together (phase 5 for the west approach, 2 for the south one) is right when that approach is
+    busy and the opposite through is light: the repo grid's asymmetric traffic (W and S carry twice
+    E and N) always is. In the 300 sampled training episodes of 2 Dec that held in only 18% (7%
+    clearly): the "axis" pattern makes opposite approaches heavy together and "symmetric" favours
+    the paired-through phases. The policy settled on phases 0 and 4 (about 30% of the green each)
+    and gave the single-approach phases 4–5% each, and on the repo traffic left phase 5 at about
+    zero probability while the west left queue held 6–13 cars and the east through was nearly
+    empty. Now every third training episode (episode % 3 == 2) comes from the repo generator
+    (`configs/set_parameters.py`, `volume_type`), its `low_volume_veh` / `high_volume_veh` scaled by a
+    factor drawn from `train_repo_veh_scale`, at the `ped_demand_levels` × `bike_demand_levels` grid
+    (`runner.episode_traffic`; such episodes log `demand_cell` "repo"). With `train_repo_rotate`
+    (default) the pattern is also rotated by 0–3 approaches, drawn per episode: the repo's own
+    orientation (W and S busy) only makes phases 5 and 2 pay off, never 1 and 6. In the repo
+    generator the through rate is heavy on W and S and light on E and N, while the turns of W and N
+    are ratio × the heavy rate and those of S and E ratio × the light one; rotation k gives each
+    approach the role of the one k places before it (W → S → E → N), so every approach is the busy
+    through-plus-turns one in a quarter of these episodes. Rotation 0 is the repo generator itself;
+    1–3 are `demand.repo_like_demand` with the same volumes, linear ramp and turn ratio (rotation 0
+    of it reproduces the generator's car rates exactly, `tests/test_demand.py`), pedestrians and
+    cyclists even at the repo-equivalent totals. Training seeds stay below the evaluation block, so
+    no test traffic is seen. Stage 0 and the MPC recording keep the sampled demand. 0 = sampled only.
+    Replaced as the default by item 15 (`train_mix = "repo"` restores this mix).
+14. **The CBF's red-light standstill margin matches SUMO's: `d_s = 1.0` (was 0.5).** With speed mode
+    31 SUMO stops every car `jmStoplineGap` (1 m by default) before a red line and will not let it
+    closer. With `d_s = 0.5` the CBF allowed CAVs to roll on to 0.5 m, so for cars standing at 1 m
+    SUMO braked harder than the CBF's command in 3.8% of the controlled steps (`sumo_overrides_stopline`),
+    which made the stop line SUMO's call, not the CBF's. With 1.0 those overrides fell to about zero in
+    the first 20 episodes of the 3 Dec run. The world model's backbone uses `d_s` too, so Stage 0 is
+    re-run with it. Unchanged on purpose (3 Dec): the headway barrier keeps the leader's last measured
+    acceleration (`a_lead_conservative = False`; SUMO's car-following assumes a leader braking hard, so
+    SUMO still has the last word in some queue discharges), and a leader stopped inside the junction on a
+    diverging lane is not seen by the CBF. Each training episode logs who set the final acceleration:
+    `last_word_cbf_rate` (the CBF changed the policy's acceleration and SUMO did not override it) and
+    `last_word_sumo_rate` (SUMO braked more than 0.3 m/s² harder than the command).
+15. **A strongly lopsided training mix of our own, and 450 training episodes: `train_mix = "skewed"`,
+    `episodes = 450`.** Item 13 trained on the repo's asymmetric traffic, yet the single-approach
+    phases stayed unused (3 Dec: phase 2 never, 1 and 5 under 10% of the green). By the critical lane
+    flows that traffic barely rewards them: running one approach's through and left together, then the
+    opposite approach's (a dual ring), needs max(L_a + T_b, T_a + L_b) of green against
+    max(T_a, T_b) + max(L_a, L_b) for both throughs then both lefts (`demand.single_approach_gain`).
+    That saves only 9% on the repo's W-E axis and 0% on its S-N axis, because its turns are 1/6 of
+    the through rate. The saving is large only when the busy approach has a heavy left AND the
+    opposite approach is quiet. `demand.skewed_demand` builds exactly that in every third training
+    episode (`train_repo_every` still sets how often): one busy approach (half the episodes) or two busy
+    neighbours, one per axis (W+S, S+E, E+N or N+W; volumes × `train_skew_two_scale` = 0.8 to stay
+    below capacity). A busy approach has a peak through drawn from `train_skew_through` (450–750 veh/h),
+    a left from `train_skew_left` (150–300 veh/h) and rights at 0.15 × the through. The other approaches
+    carry `train_skew_quiet` (0.1–0.25) × a busy approach's movements. One time profile for all
+    approaches keeps the skew all episode. Pedestrians and cyclists stay even over legs at the
+    `ped_demand_levels` × `bike_demand_levels` grid. The single-approach phase of a busy approach then
+    saves 19–40% of its axis's green; over the 150 mix episodes every approach is busy in 51–63 of them.
+    The repo generator, which the results are evaluated on, is no longer in training. A check before
+    training (4 such episodes): no teleports, vehicle delay 49–77 s under the actuated program. With the
+    mix the 27 sampled boxes got 200 of 300 episodes (4–11 per box); 450 episodes give them 300 again
+    (6–15 per box, median 11).
 
 ## Known limitations
 

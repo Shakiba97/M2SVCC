@@ -31,12 +31,13 @@ def episode_seed(cfg, use, ep):
     return SEED_BASE[use] + i
 
 
-def make_paras(cfg, seed, ped_gamma, bike_gamma=None):
+def make_paras(cfg, seed, ped_gamma, bike_gamma=None, veh_scale=None):
     """The repo's parameters (configs/set_parameters.py, including the signal set-up) for one episode.
 
     seed is both the SUMO seed and the route generator's random_seed, as the repo's main.py
     --seed sets them, so seed N gives the same traffic as the MPC / actuated run with --seed N.
-    bike_gamma None keeps set_parameters'.
+    bike_gamma None keeps set_parameters'. veh_scale multiplies the generator's low_volume_veh and
+    high_volume_veh (training episodes from the repo generator, cfg.train_repo_every); None keeps them.
     """
     paras = set_parameters("single_intersection", cfg.volume_type)
     Scenario.from_paras(paras)          # fails early for a set-up the HAC does not support
@@ -45,6 +46,10 @@ def make_paras(cfg, seed, ped_gamma, bike_gamma=None):
         paras["simulation_duration"] = d
         paras["simulation_steps"] = d // paras["delta_T"]
         paras["time_interval_seconds"] = int(d / 6)
+        set_volume_paras(paras)
+    if veh_scale is not None:
+        paras["low_volume_veh"] *= veh_scale
+        paras["high_volume_veh"] *= veh_scale
         set_volume_paras(paras)
     paras["sumo_seed"] = seed
     paras["random_seed"] = seed
@@ -84,6 +89,43 @@ def episode_demand(cfg, use, ep):
     return d.info["ped_gamma"], d.info["bike_gamma"], d
 
 
+def episode_traffic(cfg, use, ep):
+    """(ped_gamma, bike_gamma, demand, veh_scale) of episode ep: episode_demand's, except that with
+    cfg.train_repo_every = n > 0 every n-th training episode (ep % n == n - 1) is a mix episode at
+    the ped_demand_levels x bike_demand_levels grid. cfg.train_mix "skewed" (default): our strongly
+    lopsided traffic, demand.skewed_demand (README Departures 15). "repo": the repo's
+    asymmetric traffic, its vehicle volumes scaled
+    by a factor drawn from cfg.train_repo_veh_scale, rotated by 0-3 approaches when
+    cfg.train_repo_rotate: rotation 0 is the repo generator itself (demand None, veh_scale), the others
+    demand.repo_like_demand (README Departures 13)."""
+    n = cfg.train_repo_every
+    if use == "train" and n > 0 and ep % n == n - 1 and cfg.demand_source == "sampled":
+        import numpy as np
+        i = ep // n
+        n_ped = len(cfg.ped_demand_levels)
+        ped = cfg.ped_demand_levels[i % n_ped]
+        bike = cfg.bike_demand_levels[(i // n_ped) % len(cfg.bike_demand_levels)]
+        rng = np.random.default_rng((cfg.base_seed, SEED_BASE[use], ep, 13))
+        if cfg.train_mix == "skewed":    # strongly lopsided traffic of our own (README Departures 15)
+            from .env.demand import skewed_demand
+            p = set_parameters("single_intersection", cfg.volume_type)
+            d = skewed_demand(cfg, rng, ped, bike if bike is not None else p["poisson_gamma_bike"])
+            return ped, d.info["bike_gamma"], d, None
+        if cfg.train_mix != "repo":
+            raise ValueError(f"train_mix = {cfg.train_mix!r}: use 'skewed' or 'repo'")
+        lo, hi = cfg.train_repo_veh_scale
+        scale = float(rng.uniform(lo, hi))
+        rotation = int(rng.integers(4)) if cfg.train_repo_rotate else 0
+        if rotation == 0:            # the repo generator itself: the evaluation grid's pattern
+            return ped, bike, None, scale
+        from .env.demand import repo_like_demand
+        p = set_parameters("single_intersection", cfg.volume_type)
+        d = repo_like_demand(cfg, rotation, scale, ped, bike if bike is not None else p["poisson_gamma_bike"],
+                             p["low_volume_veh"], p["high_volume_veh"], p["left_right_ratio"])
+        return ped, d.info["bike_gamma"], d, None
+    return (*episode_demand(cfg, use, ep), None)
+
+
 def eval_demand(cfg, i):
     """The i-th demand of the sampled evaluation suite and its seed (30000 + i): the same suite for
     every run with the same demand_* ranges, whatever base_seed is."""
@@ -119,7 +161,7 @@ def _demand_tag(demand):
 def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None, world_model=None,
                 training=False, episode=0, model_buffer=None, program="hrl", results_dir=None,
                 max_extra_seconds=1800, printer=print, teacher_factory=None, record_upper=False,
-                bike_gamma=None, demand=None, drive_cavs=True, time_to_teleport=None, ssm=True):
+                bike_gamma=None, demand=None, drive_cavs=True, time_to_teleport=None, ssm=True, veh_scale=None):
     """demand: a hrl/env/demand.py Demand replacing the repo generator's traffic (ped_gamma and
     bike_gamma then only label the results file; pass the demand's repo-equivalent rates).
     program: "hrl" (the HAC), "actuated" (the repo's actuated program, Concurrent only) or
@@ -129,9 +171,10 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
     stats["upper_rows"]. drive_cavs False leaves the CAVs to SUMO's car following, like the
     human-driven cars (record_mpc_upper.py --cav-driving sumo). time_to_teleport: None uses
     cfg.time_to_teleport; train.py passes cfg.train_time_to_teleport. ssm False runs without SUMO's
-    SSM conflict device (train.py passes cfg.train_ssm)."""
+    SSM conflict device (train.py passes cfg.train_ssm). veh_scale: the repo generator's vehicle
+    volumes scaled (episode_traffic); its episodes log demand_cell "repo"."""
     from .env.baseline import CyclicBaseline
-    paras = make_paras(cfg, seed, ped_gamma, bike_gamma)
+    paras = make_paras(cfg, seed, ped_gamma, bike_gamma, veh_scale=veh_scale)
     env = HRLIntersection(paras, cfg, run_dir, label, demand=demand)
     env.start(program, time_to_teleport=time_to_teleport, ssm=ssm)
     ctrl = teacher = None
@@ -201,6 +244,9 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
         "power_cav_kws": env.power_total_cav_external_model / max(len(paras["veh_id_with_ev"]["cav_ev"]), 1),
         "results_file": path,
     })
+    if veh_scale is not None:       # a training episode from the repo generator (episode_traffic)
+        stats.update(demand_cell="repo", demand_veh_pattern=cfg.volume_type, demand_veh_peak=paras["high_volume_veh"],
+                     demand_ped_gamma=ped_gamma, demand_bike_gamma=paras["poisson_gamma_bike"])
     return stats
 
 

@@ -98,12 +98,37 @@ class WorldModelPlanner:
         return self._upper_state(tracker, q[:J].numpy(), n[:J].numpy(), d[:J].numpy(), v.numpy(), ped_counts,
                                  ped_delays, q[J:].numpy(), n[J:].numpy(), d[J:].numpy(), lane_wait=lane_wait)
 
+    def _lane_green_steps(self, schedule):
+        """(len(schedule), J) bool: car lane j has a green (G or g) link in the schedule's state at step p."""
+        links = [self.plan.lane_links[lane] for lane in self.plan.lane_ids]
+        return np.array([[any(self.plan.all_states[idx][l] in "Gg" for l in ls) for ls in links] for idx in schedule],
+                        bool).reshape(len(schedule), len(links))
+
+    def _lane_wait_path(self, lane_wait, schedule):
+        """Each car lane's longest wait at every step of an option (as for the waiting pedestrians):
+        it grows while the lane is red and someone waits on it, and is 0 from the lane's first green
+        step on (its waiting road users start to move). Arrivals are not predicted."""
+        J = len(self.plan.lane_ids)
+        w0 = np.zeros(J) if lane_wait is None else np.asarray(lane_wait, float)
+        green = self._lane_green_steps(schedule)
+        served = np.logical_or.accumulate(green, axis=0) if len(schedule) else np.zeros((0, J), bool)
+        t = (np.arange(len(schedule)) + 1)[:, None] * self.cfg.dt
+        return np.where(served | (w0 <= 0)[None, :], 0.0, w0[None, :] + t)
+
     def _advance_lane_wait(self, lane_wait, k, schedule):
-        """Each car lane's longest wait at the end of an option, as for the waiting pedestrians: 0
-        for a lane phase k serves, the option's length longer elsewhere (arrivals not predicted)."""
-        if lane_wait is None:
-            lane_wait = np.zeros(len(self.plan.lane_ids))
-        return np.where(self.plan.A[k] > 0, 0.0, np.asarray(lane_wait, float) + len(schedule) * self.cfg.dt)
+        """Each car lane's longest wait at the end of an option (_lane_wait_path's last step)."""
+        path = self._lane_wait_path(lane_wait, schedule)
+        if len(path):
+            return path[-1]
+        return np.zeros(len(self.plan.lane_ids)) if lane_wait is None else np.asarray(lane_wait, float)
+
+    def _predicted_wait_charge(self, lane_wait, schedule):
+        """The starvation charge (upper/reward.py wait_cost_rate) integrated over an option, from the
+        predicted lane waits (_lane_wait_path), in the units of r_upper's veh term."""
+        cfg = self.cfg
+        path = self._lane_wait_path(lane_wait, schedule)
+        charge = np.minimum(cfg.wait_slope * np.maximum(0.0, path - cfg.wait_grace), cfg.wait_cap)
+        return float(charge.sum() * cfg.dt)
 
     def _ped_wait_seconds(self, schedule, crossing):
         """Seconds of a schedule before crossing gets its walk (all of it if it never does): how
@@ -222,7 +247,9 @@ class WorldModelPlanner:
                 ped = sum(peds[c] * delays[c] for c in peds) * d
             a, b, g = self.weights
             switch = self.cfg.switch_cost * (n_clear > 0)
-            r = -self.cfg.upper_reward_scale * (a * veh + b * ped + g * bike + switch)
+            # the starvation charge of the option, as r_upper charges it (README Departures 10)
+            wait = self._predicted_wait_charge(getattr(self, "_lane_wait", None), sched)
+            r = -self.cfg.upper_reward_scale * (a * (veh + wait) + b * ped + g * bike + switch)
             score = r + self.cfg.gamma_up ** (d / self.cfg.window) * float(self.upper.value(s_next, tr.mask())[0])
             if score > best_score:
                 best, best_score = int(k), score

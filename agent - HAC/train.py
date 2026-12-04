@@ -19,7 +19,7 @@ import time
 import torch
 
 from common_cli import parser, setup
-from hrl.runner import build_agents, episode_demand, episode_seed, load_checkpoint, run_episode, save_checkpoint
+from hrl.runner import build_agents, episode_seed, episode_traffic, load_checkpoint, run_episode, save_checkpoint
 from hrl.world_model.data import ModelBuffer
 from hrl.world_model.training import train_residuals, validate
 
@@ -45,8 +45,11 @@ LOG_FIELDS = ["episode", "seed", "ped_gamma", "bike_gamma", "sim_steps", "wall_s
               "hard_brake_rate", "jerk_abs_mean",
               # lower level: reward per CAV-step and by term, targets, raw actions, SAC diagnostics
               "r_lower_per_step", "r_lower_energy_sum", "r_lower_distance_sum", "r_lower_intervention_sum",
-              "r_lower_headway_sum", "r_lower_goal_sum", "r_lower_standstill_sum", "r_lower_intervention_share",
-              "goal_reached_share", "mean_goal_overshoot", "stand_gap_share", "mean_stand_excess", "a_raw_mean", "a_raw_std", "a_raw_saturation", "lower_random_steps",
+              "r_lower_headway_sum", "r_lower_goal_sum", "r_lower_standstill_sum", "r_lower_closing_sum",
+              "r_lower_intervention_share",
+              "goal_reached_share", "mean_goal_overshoot", "stand_gap_share", "mean_stand_excess",
+              "last_word_cbf_rate", "last_word_sumo_rate", "last_word_cbf", "last_word_sumo", "last_word_sumo_after_cbf",
+              "last_word_steps", "a_raw_mean", "a_raw_std", "a_raw_saturation", "lower_random_steps",
               "lower_pi_loss", "lower_q_mean", "lower_entropy", "lower_updates",
               # upper level: reward by term, weights, how phases were chosen, SAC diagnostics
               "upper_cost_veh", "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "veh_wait_max",
@@ -176,14 +179,15 @@ def main():
         for ep in range(start, cfg.episodes):
             ### per-episode setup (seeds, time, etc.)
             seed = episode_seed(cfg, "train", ep)
-            ped, bike, demand = episode_demand(cfg, "train", ep)
+            ped, bike, demand, veh_scale = episode_traffic(cfg, "train", ep)
             t0 = time.time()
 
             ### run one episode, the core of the train.py
             ### stats = a Python dictionary holding one episode's summary numbers: delays, fuel, safety counts, reward totals, losses and so on. It's built in three layers while the episode runs and just after it ends. train.py then writes it as one row of train_log.csv and prints a few of its values.
             stats = run_episode(cfg, run_dir, "train", seed, ped, lower=lower, upper=upper, world_model=wm,
                                 training=True, episode=ep, model_buffer=model_buffer, bike_gamma=bike,
-                                demand=demand, time_to_teleport=cfg.train_time_to_teleport, ssm=cfg.train_ssm)
+                                demand=demand, time_to_teleport=cfg.train_time_to_teleport, ssm=cfg.train_ssm,
+                                veh_scale=veh_scale)
 
             # World-model check, test-then-train: this episode's frames (the newest B_model
             # episode) before the model is fine-tuned on them, so held-out traffic under the
@@ -208,7 +212,8 @@ def main():
 
             ## print during training
             dem = (f"demand {demand.info['cell']} veh {demand.info['veh_peak']:.0f} ped {ped} bike {bike}"
-                   if demand is not None else f"ped {ped} bike {bike}")
+                   if demand is not None else f"repo x{veh_scale:.2f} ped {ped} bike {bike}"
+                   if veh_scale is not None else f"ped {ped} bike {bike}")
             print(f"ep {ep:4d} seed {seed} {dem}: veh TL "
                   f"{stats['veh_time_loss']:.1f}s  ped TL {stats['ped_time_loss']:.1f}s  bike TL "
                   f"{stats['bike_time_loss']:.1f}s  fuel {stats['fuel_cav_mg']:.1f}  CBF {stats['cbf_intervention_rate']:.2%}"

@@ -230,6 +230,100 @@ def total_cap(cfg, ped_gamma, bike_gamma):
     return hi - (hi - lo) * min(max((load - 0.5) / 0.5, 0.0), 1.0)
 
 
+def repo_like_demand(cfg, rotation, scale, ped_gamma, bike_gamma, low, high, ratio):
+    """The repo generator's asymmetric car demand (configs/set_parameters.py set_volume_paras and
+    environment/sumo_routes_generator.py), rotated by `rotation` approaches (0-3) around the junction.
+    Unrotated: through W and S ramp low -> high veh/h, E and N half that; the turns of W and N are
+    ratio x the heavy through rate, those of S and E ratio x the light one. Rotation 1 gives S what W
+    had, E what S had, N what E had and W what N had, so every approach plays every role over the
+    four rotations (cfg.train_repo_every). Volumes x scale; the same linear ramp low -> high on every
+    approach; pedestrians and cyclists even over legs and approaches at the repo-equivalent totals."""
+    n = cfg.demand_intervals
+    hi_t, lo_t = high * scale, high * scale / 2          # peak through volume, heavy and light
+    base = {"W": (hi_t, ratio * hi_t), "S": (hi_t, ratio * lo_t), "E": (lo_t, ratio * lo_t), "N": (lo_t, ratio * hi_t)}
+    rot = {APPROACHES[(i + rotation) % 4]: base[a] for i, a in enumerate(APPROACHES)}
+    veh_peak = {a: t + 2 * turn for a, (t, turn) in rot.items()}
+    turns = {a: (turn / veh_peak[a], turn / veh_peak[a]) for a, (t, turn) in rot.items()}
+    ramp = profile("rising", low / high, n)
+    flat = {u: np.ones(n) for u in APPROACHES + ("diag",)}
+    even = {a: 0.25 for a in APPROACHES}
+    info = {"cell": f"repo_rot{rotation}", "veh_peak": round(hi_t, 1), "ped_gamma": ped_gamma, "bike_gamma": bike_gamma,
+            "veh_pattern": f"repo_rot{rotation}", "ped_pattern": "even", "bike_pattern": "even",
+            "veh_busiest": round(max(veh_peak.values()), 1), "veh_total": round(sum(veh_peak.values()), 1),
+            "veh_capped": False}
+    return make_demand(cfg.simulation_duration / n, n, veh_peak, turns, {a: 0.25 for a in APPROACHES},
+                       {a: ramp for a in APPROACHES}, PED_TOTAL_PER_GAMMA * ped_gamma, even,
+                       {a: 0.5 for a in APPROACHES}, 0.5, (0.25,) * 4, flat, BIKE_TOTAL_PER_GAMMA * bike_gamma, even,
+                       {a: (ratio, ratio) for a in APPROACHES}, flat, info=info)
+
+
+def single_approach_gain(demand, interval=-1):
+    """Per axis ("WE", "SN"): the share of that axis's green time that the single-approach phases
+    (through + left of one approach, then the other approach's) save over the paired phases (both
+    throughs, then both lefts), from the critical lane flows in one interval (default the last).
+    Paired phases need max(T_a, T_b) + max(L_a, L_b); the sequence single a -> both throughs ->
+    single b needs max(L_a + T_b, T_a + L_b) (a dual ring). T = the busier through lane (lane 4,
+    or lane 3 with its right turns), L = the left lane. 0 when the approaches are alike."""
+    out = {}
+    for a, b in AXES:
+        f = {}
+        for x in (a, b):
+            t, l, r = (demand.cars[MOVES[x][k]][interval] for k in ("through", "left", "right"))
+            s = demand.through_shared[x]
+            f[x] = (max(t * (1 - s), t * s + r), l)
+        paired = max(f[a][0], f[b][0]) + max(f[a][1], f[b][1])
+        ring = max(f[a][1] + f[b][0], f[a][0] + f[b][1])
+        out[a + b] = 1.0 - ring / paired if paired > 0 else 0.0
+    return out
+
+
+def skewed_demand(cfg, rng, ped_gamma, bike_gamma):
+    """Strongly lopsided car traffic, for the training mix (cfg.train_mix = "skewed", README
+    Departures 15): one busy approach, or two busy neighbouring ones (share cfg.train_skew_two),
+    each with a heavy through (cfg.train_skew_through) AND a heavy left (cfg.train_skew_left); the
+    other approaches carry cfg.train_skew_quiet x the busy approach's movements. Then the single-
+    approach phase of a busy approach saves about a quarter of its axis's green time over the paired
+    phases (single_approach_gain), against at most 9% in the repo's asymmetric traffic, so phases 1,
+    2, 5 and 6 clearly pay off. Two busy approaches are neighbours (W+S, S+E, E+N, N+W), one per axis,
+    so both axes reward their single-approach phase; their volumes are x cfg.train_skew_two_scale to
+    stay below capacity. One time profile for all approaches (a SHAPES shape, floor drawn from
+    demand_profile_floor), so the skew holds all episode. Pedestrians and cyclists even over legs
+    and approaches at the repo-equivalent totals, as in repo_like_demand."""
+    n = cfg.demand_intervals
+    two = rng.uniform() < cfg.train_skew_two
+    first = int(rng.integers(4))
+    busy = [APPROACHES[first]] + ([APPROACHES[(first + 1) % 4]] if two else [])
+    k = cfg.train_skew_two_scale if two else 1.0
+    peak, turns = {}, {}
+    for a in busy:
+        t = k * rng.uniform(*cfg.train_skew_through)
+        l = k * rng.uniform(*cfg.train_skew_left)
+        peak[a] = (t, l, 0.15 * t)
+    ref = [peak[a] for a in busy]
+    for a in APPROACHES:
+        if a not in peak:
+            q = rng.uniform(*cfg.train_skew_quiet)
+            t, l, r = ref[int(rng.integers(len(ref)))]
+            peak[a] = (q * t, q * l, q * r)
+    veh_peak = {a: t + l + r for a, (t, l, r) in peak.items()}
+    turns = {a: (l / veh_peak[a], r / veh_peak[a]) for a, (t, l, r) in peak.items()}
+    shape = profile(SHAPES[rng.integers(len(SHAPES))], rng.uniform(*cfg.demand_profile_floor), n)
+    flat = {u: np.ones(n) for u in APPROACHES + ("diag",)}
+    even = {a: 0.25 for a in APPROACHES}
+    cell = f"skew{len(busy)}_{''.join(busy)}"
+    info = {"cell": cell, "veh_peak": round(max(t for t, _, _ in peak.values()), 1), "ped_gamma": ped_gamma,
+            "bike_gamma": bike_gamma, "veh_pattern": cell, "ped_pattern": "even", "bike_pattern": "even",
+            "veh_busiest": round(max(veh_peak.values()), 1), "veh_total": round(sum(veh_peak.values()), 1),
+            "veh_capped": False}
+    d = make_demand(cfg.simulation_duration / n, n, veh_peak, turns, {a: 0.25 for a in APPROACHES},
+                    {a: shape for a in APPROACHES}, PED_TOTAL_PER_GAMMA * ped_gamma, even,
+                    {a: 0.5 for a in APPROACHES}, 0.5, (0.25,) * 4, flat, BIKE_TOTAL_PER_GAMMA * bike_gamma, even,
+                    {a: (1 / 6, 1 / 6) for a in APPROACHES}, flat, info=info)
+    gain = single_approach_gain(d, int(np.argmax(shape)))
+    d.info["single_gain"] = {ax: round(g, 3) for ax, g in gain.items()}
+    return d
+
+
 def sample_demand(cfg, rng, cell):
     """One episode's demand. cell = (vehicle, pedestrian, cyclist) third of each level range
     (0 low, 1 medium, 2 high); the spatial pattern, turning shares, lane use and time profile

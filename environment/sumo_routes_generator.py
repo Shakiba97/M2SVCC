@@ -386,12 +386,14 @@ class SumoRoutesGenerator:
             # total_number = vehNr_WE + vehNr_WN + vehNr_WS + vehNr_SN + vehNr_SE + vehNr_SW + vehNr_EW + vehNr_EN + vehNr_ES + vehNr_NS + vehNr_NE + vehNr_NW
 
         veh_id_with_ev = {"cav_ice": set(), "cav_ev": set(), "hdv_ice": set(), "hdv_ev": set()}
-        for temp in cav_ids["all"]:
+        # sorted: a set's order changes with every Python start (hash randomisation), so looping over
+        # the set itself gave different cars the EV draws in every run of the same seed
+        for temp in sorted(cav_ids["all"]):
             if random.uniform(0, 1) < ratio_ev:
                 veh_id_with_ev["cav_ev"].add(temp)
             else:
                 veh_id_with_ev["cav_ice"].add(temp)
-        for temp in hdv_ids["all"]:
+        for temp in sorted(hdv_ids["all"]):
             if random.uniform(0, 1) < ratio_ev:
                 veh_id_with_ev["hdv_ev"].add(temp)
             else:

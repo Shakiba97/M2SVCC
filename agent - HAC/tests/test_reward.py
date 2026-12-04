@@ -13,7 +13,8 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from hac_config import HACConfig  # noqa: E402
 from hrl.env.sumo_env import HRLIntersection  # noqa: E402
-from hrl.lower.reward import lower_step_reward, red_distance_credit, standstill_excess  # noqa: E402
+from hrl.lower.reward import (closing_metres, lower_step_reward, packed_room, red_distance_credit,  # noqa: E402
+                              standstill_excess)
 from hrl.upper.reward import upper_cost_terms, wait_cost_rate  # noqa: E402
 from hrl.upper.signal_plan import GREEN, RED  # noqa: E402
 from hrl.upper.decision import UpperDecisionMixin  # noqa: E402
@@ -227,6 +228,60 @@ def test_standstill_term_in_lower_reward():
     assert abs((r0 - r1)[0] - p1["standstill"][0]) < 1e-12
     r2, p2 = lower_step_reward(HACConfig(w_stand=0.0), **kw, d_stop_next=one(12.0))
     assert p2["standstill"][0] == 0.0 and r2[0] == r0[0]
+
+
+def test_lookahead_predicts_the_starvation_charge():
+    # The lookahead's option cost includes the starvation charge from the predicted lane waits: a
+    # lane past wait_grace that stays red keeps charging; one the option serves stops at its first
+    # green step; an empty lane never charges.
+    plan = plan_for("Concurrent", "permitted_right")
+    cfg = HACConfig()
+    me = object.__new__(WorldModelPlanner)      # the planner's methods, without a controller around it
+    me.plan, me.cfg = plan, cfg
+    J = len(plan.lane_ids)
+    k_srv = 4
+    lane = int(np.flatnonzero(plan.A[k_srv])[0])                 # a lane phase 4 serves
+    k_red = next(k for k in range(plan.n_phases) if not plan.A[k, lane])
+    w = np.zeros(J)
+    w[lane] = 250.0
+    stay, _ = plan.option_schedule(k_red, k_red, 10)             # the lane stays red
+    serve, _ = plan.option_schedule(k_red, k_srv, 10)            # clearance (red for the lane), then green
+    links = plan.lane_links[plan.lane_ids[lane]]
+    first_green = next(p for p, idx in enumerate(serve) if any(plan.all_states[idx][l] in "Gg" for l in links))
+
+    def expect(n):
+        return sum(min(cfg.wait_slope * (250.0 + (p + 1) * cfg.dt - cfg.wait_grace), cfg.wait_cap)
+                   for p in range(n)) * cfg.dt
+    assert abs(me._predicted_wait_charge(w, stay) - expect(len(stay))) < 1e-9
+    assert abs(me._predicted_wait_charge(w, serve) - expect(first_green)) < 1e-9
+    assert 0 < first_green < len(serve) and expect(first_green) < expect(len(serve))
+    assert me._predicted_wait_charge(np.zeros(J), stay) == 0.0
+    w_end = me._advance_lane_wait(w, k_red, stay)
+    assert w_end[lane] == 250.0 + len(stay) * cfg.dt and (np.delete(w_end, lane) == 0).all()
+    assert me._advance_lane_wait(w, k_srv, serve)[lane] == 0.0
+
+
+def test_closing_pay():
+    # Without right-of-way and below v_close, the metres towards the packed position (d_0 behind the
+    # leader, stand_line_gap before the line) are paid w_close each; not past it, not at speed, not on green.
+    cfg = HACConfig()
+    one = lambda x, t=float: np.array([x], dtype=t)  # noqa: E731
+    room = packed_room(cfg, gap=one(6.7), has_lead=one(True, bool), d_stop=one(30.0))[0]
+    assert abs(room - 4.7) < 1e-12                                            # 6.7 m gap - d_0
+    assert packed_room(cfg, gap=one(np.inf), has_lead=one(False, bool), d_stop=one(5.0))[0] == 4.0   # line - 1 m
+    assert packed_room(cfg, gap=one(1.5), has_lead=one(True, bool), d_stop=one(9.0))[0] == 0.0
+    cm = lambda **k: float(closing_metres(cfg, **{n: one(v, bool if n == "gated" else float) for n, v in k.items()})[0])  # noqa: E731
+    assert cm(gated=False, v=0.5, dist=0.3, room=4.7) == 0.3
+    assert cm(gated=False, v=0.5, dist=6.0, room=4.7) == 4.7                 # not past the packed position
+    assert cm(gated=False, v=cfg.v_close + 0.1, dist=1.0, room=4.7) == 0.0  # at speed: not paid
+    assert cm(gated=True, v=0.5, dist=1.0, room=4.7) == 0.0                 # with right-of-way: the distance term
+    kw = dict(is_ev=one(True, bool), v=one(0.5), a=one(0.5), dist=one(0.3), gated=one(False, bool), a_raw=one(0.5),
+              a_star=one(0.5), gap_next=one(6.0), v_next=one(0.75), has_lead_next=one(True, bool))
+    r0, p0 = lower_step_reward(cfg, **kw)
+    r1, p1 = lower_step_reward(cfg, **kw, room=one(4.7))
+    assert p0["closing"][0] == 0.0 and abs(p1["closing"][0] - cfg.w_close * 0.3) < 1e-12
+    assert abs((r1 - r0)[0] - p1["closing"][0]) < 1e-12
+    assert lower_step_reward(HACConfig(w_close=0.0), **kw, room=one(4.7))[1]["closing"][0] == 0.0
 
 
 if __name__ == "__main__":

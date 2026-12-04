@@ -23,7 +23,7 @@ REMOVED_FIELDS = {"yellow_time": _TIMING, "all_red_time": _TIMING,
 class HACConfig:
     # ---------------------------------------------------------------- run
     run_name: str = "phase1"
-    episodes: int = 300
+    episodes: int = 450     # 300 until 3 Dec; 450 gives the sampled boxes their 300 episodes back next to the mix (README Departures 15)
     # Episode ep's seed is its use's block + base_seed + ep: training 0, Stage 0 10000, MPC
     # recording 20000 (hrl/runner.py). The seed sets SUMO's seed and the route generator's
     # random_seed, so every episode has its own vehicles, pedestrians and cyclists. Evaluation uses
@@ -92,6 +92,34 @@ class HACConfig:
     # unchanged (a re-run without it matched the pilot exactly). Evaluation, Stage 0 and the MPC
     # recording keep it, so their conflict counts stay comparable with the MPC and actuated runs.
     train_ssm: bool = False
+    # Training traffic mix (README Departures 13): every train_repo_every-th training episode
+    # (episode % n == n - 1) uses the repo's own generator (configs/set_parameters.py, volume_type;
+    # asymmetric: W and S carry twice E and N) with low_volume_veh / high_volume_veh scaled by a factor
+    # drawn from train_repo_veh_scale, at the ped_demand_levels x bike_demand_levels grid. The sampled
+    # patterns made a single-approach phase (through + left of one approach) pay off in only 18% of
+    # the 300 training episodes of 2 Dec, while the repo grid the results are compared on always does.
+    # Training seeds stay below the evaluation block. 0 = sampled demand only.
+    train_repo_every: int = 3
+    train_repo_veh_scale: tuple = (0.7, 1.5)
+    # Rotate that asymmetric pattern by 0-3 approaches (drawn per episode), so every approach is the
+    # busy one in some episodes and every single-approach phase (1, 2, 5, 6) pays off sometimes; the
+    # repo's own orientation (W and S busy) only teaches phases 5 and 2. Rotation 0 is the repo
+    # generator itself, 1-3 hrl/env/demand.py repo_like_demand with its volumes, ramp and turn ratio.
+    train_repo_rotate: bool = True
+    # What those mix episodes are (README Departures 15): "skewed" = our own strongly lopsided traffic
+    # (hrl/env/demand.py skewed_demand), "repo" = the repo's asymmetric traffic above (Departures 13).
+    # The repo's traffic barely rewards the single-approach phases: by the critical lane flows they save
+    # 9% of the W-E axis's green and 0% of the S-N axis's over the paired phases (demand.single_approach_gain),
+    # so phase 2 never pays there. Skewed: one busy approach, or two busy neighbours (share
+    # train_skew_two, volumes x train_skew_two_scale), each with a heavy through AND a heavy left; the
+    # quiet approaches carry train_skew_quiet x those rates. Peak veh/h. The single-approach phase of a
+    # busy approach then saves about 20-30% of its axis's green. Also keeps the evaluation generator out of training.
+    train_mix: str = "skewed"
+    train_skew_through: tuple = (450.0, 750.0)
+    train_skew_left: tuple = (150.0, 300.0)
+    train_skew_quiet: tuple = (0.1, 0.25)
+    train_skew_two: float = 0.5
+    train_skew_two_scale: float = 0.8
     torch_threads: int = 8
     device: str = "cpu"
 
@@ -139,7 +167,11 @@ class HACConfig:
     # barrier alone keeps gap >= d_0 at gamma_c = 0.2 and 0.5 but not at 1.0 (collision); with the
     # h_stop backstop 1.0 still ends at 1.95 m (README Decision 2).
     gamma_c: float = 0.5
-    d_s: float = 0.5                         # standstill margin of h_red [m]
+    # Standstill margin of h_red [m]: where the CBF lets a CAV stop before a red line. 1.0 = SUMO's own
+    # stop position (jmStoplineGap, default 1 m): with 0.5 SUMO braked harder than the CBF in 3.8% of the
+    # controlled steps, cars standing at 1 m whose CBF-allowed creep SUMO refused (README Departures 14).
+    # The world model's backbone uses it too (red-light stop decision, cyclists' stopping speed).
+    d_s: float = 1.0
     tau_h: float = 1.0                       # safe time headway [s] (repo tau_cf)
     d_0: float = 2.0                         # bumper-to-bumper jam gap [m] (SUMO minGap)
     red_linear_approx: bool = False          # use a_red ≈ c0/c1 instead of the exact root
@@ -267,6 +299,16 @@ class HACConfig:
     stand_line_gap: float = 1.0
     stand_cap: float = 10.0
     v_stand: float = 0.1
+    # Closing pay (README Departures 11): without right-of-way and slower than v_close at the start of
+    # the step, the metres a CAV drives towards the packed position (d_0 behind its leader, or
+    # stand_line_gap before the line, whichever is nearer) earn w_close each, at once, as a metre with
+    # right-of-way does; metres past it earn nothing. The RL counterpart of the MPC's f_dist with its
+    # stop-line and spacing limits: a CAV that stopped short of the queue or is creeping up is paid to
+    # close it. Only below v_close, so the approach at speed stays a fuel / reference trade-off (paying
+    # every metre towards a red would reward rushing to the queue). Metres paid here leave the
+    # window-end red credit. 0 = off.
+    w_close: float = 1.0
+    v_close: float = 2.0
 
     # ---------------------------------------------------------- SAC (Sec. 6.3)
     gamma_lo: float = 0.975                  # per 0.5 s step
@@ -286,7 +328,11 @@ class HACConfig:
     lower_warmup_transitions: int = 5_000
     upper_warmup_transitions: int = 500
     upper_random_episodes: int = 5           # uniform legal phases while B_upper fills
-    lower_target_entropy: float = -1.0
+    # Entropy of the lower policy, in acceleration units (after the tanh map to [a_min, a_max]). SAC's
+    # usual -dim(A) = -1 assumes actions in [-1, 1]; in m/s^2 it leaves a spread of about +-0.09 m/s^2,
+    # reached within 5 episodes on 2 Dec (alpha 0.20 -> 0.01), after which a stopped CAV never tried
+    # moving up. 0.5 = about +-0.4 m/s^2 (README Departures 11). Training only: evaluation acts on the mean.
+    lower_target_entropy: float = 0.5
     upper_target_entropy_ratio: float = 0.5  # target = ratio * log(number of legal phases)
     checkpoint_every: int = 10
 

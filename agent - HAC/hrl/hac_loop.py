@@ -26,12 +26,12 @@ Episode statistics (self.stats, turned into rates and means by finish(); README 
 counts and sums are gathered where the quantity is computed, so each one says what it measures
 there. Logging only: nothing here changes what the agents see, do or learn.
 """
-import sys
 import time
 
 import numpy as np
 
-from .lower.reward import goal_potential, lower_step_reward, red_distance_credit, standstill_excess, window_goal_reward
+from .lower.reward import (goal_potential, lower_step_reward, packed_room, red_distance_credit, standstill_excess,
+                           window_goal_reward)
 from .lower.state import lower_obs
 from .safety.cbf import B_SPEED, BOUND_NAMES, CBFParams, can_stop, cbf_filter, h_green, red_activation
 from .upper.decision import UpperDecisionMixin
@@ -70,10 +70,14 @@ EXTRA_COUNTS = (
     # lower reward by term, as signed contributions (lower/reward.py); r_lower_sum = their sum
     # + red_credit_sum when cfg.red_distance_credit
     "r_lower_energy_sum", "r_lower_distance_sum", "r_lower_intervention_sum", "r_lower_headway_sum",
-    "r_lower_goal_sum", "r_lower_standstill_sum",
+    "r_lower_goal_sum", "r_lower_standstill_sum", "r_lower_closing_sum",
     # CAVs standing without right-of-way (step 1, lower/reward.py standstill_excess): steps, steps
     # with room past what a stopped queue needs, and that room summed [m], counted with w_stand = 0 too
     "stand_red_steps", "stand_gap_steps", "stand_excess_sum",
+    # who had the last word on each controlled step's acceleration (step 1): the CBF lowered the
+    # policy's action and SUMO took it as given; SUMO braked harder than the CBF's command (> 0.3 m/s^2,
+    # as sumo_overrides), with or without a CBF correction first; out of last_word_steps
+    "last_word_steps", "last_word_cbf", "last_word_sumo", "last_word_sumo_after_cbf",
     # window-end targets (step 2)
     "goal_overshoot_sum", "goal_reached",
     # upper reward by term (upper/decision.py _finish_option): cost integrals and penalties
@@ -137,9 +141,6 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         self._last_cost = (0.0, 0.0, 0.0)
         self._last_wait = 0.0
         self._lane_wait = np.zeros(len(plan.lane_ids))   # each car lane's longest current wait [s]
-        if cfg.upper_lookahead and cfg.wait_slope > 0:
-            print("WARNING: upper_lookahead's predicted option cost leaves out the starvation charge "
-                  "(wait_slope); the transitions stored for the SAC include it", file=sys.stderr)
         self.losses = {}             # value of each SAC diagnostic at the episode's last update
         self._loss_sum, self._loss_n = {}, {}    # their sums and counts over the episode's updates
         self.wm_pred = None          # the current option's world-model prediction (planner.compute_targets)
@@ -290,7 +291,14 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                 v_next, x_next, hl, g_next = max(0.0, p["v"] + a_s * dt), p["x"] + odo - p["odo"], False, np.inf
                 terminal[vid] = True
             a_meas = (v_next - p["v"]) / dt
-            if abs(a_meas - p["a_star"]) > 0.3 and a_meas < p["a_star"]:
+            overridden = abs(a_meas - p["a_star"]) > 0.3 and a_meas < p["a_star"]
+            self.stats["last_word_steps"] += 1
+            if overridden:
+                self.stats["last_word_sumo"] += 1
+                self.stats["last_word_sumo_after_cbf"] += int(p.get("cbf_lowered", False))
+            elif p.get("cbf_lowered", False):
+                self.stats["last_word_cbf"] += 1
+            if overridden:
                 self.stats["sumo_overrides"] += 1
                 if p["red_active"] and -p["x"] < 5.0:
                     self.stats["sumo_overrides_stopline"] += 1
@@ -308,11 +316,12 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                                          dist=np.array([odo - p["odo"]]), gated=np.array([p["gated"]]),
                                          a_raw=np.array([p["a_raw"]]), a_star=np.array([p["a_star"]]),
                                          gap_next=np.array([g_next]), v_next=np.array([v_next]),
-                                         has_lead_next=np.array([hl]), d_stop_next=np.array([-x_next]))
+                                         has_lead_next=np.array([hl]), d_stop_next=np.array([-x_next]),
+                                         room=np.array([p.get("room", 0.0)]))
             rewards[vid] = float(r[0])
             if np.isfinite(rewards[vid]):       # as r_lower_sum, which skips non-finite rewards
                 for term, sign in (("energy", -1), ("distance", 1), ("intervention", -1), ("headway", -1),
-                                   ("standstill", -1)):
+                                   ("standstill", -1), ("closing", 1)):
                     self.stats[f"r_lower_{term}_sum"] += sign * float(parts[term][0])
             if not p["gated"] and v_next < cfg.v_stand and x_next < 0:
                 ex = float(standstill_excess(cfg, gated=np.array([False]), v_next=np.array([v_next]),
@@ -322,7 +331,9 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                 self.stats["stand_gap_steps"] += int(ex > 0)
                 self.stats["stand_excess_sum"] += ex
             if not p["gated"] and vid in self.option.red_caps:     # meters without right-of-way
-                self.option.red_dist[vid] = self.option.red_dist.get(vid, 0.0) + (odo - p["odo"])
+                # metres already paid as closing pay (cfg.w_close) leave the window-end red credit
+                paid = float(parts["closing"][0]) / cfg.w_close if cfg.w_close > 0 else 0.0
+                self.option.red_dist[vid] = self.option.red_dist.get(vid, 0.0) + (odo - p["odo"]) - paid
             if terminal[vid]:
                 rewards[vid] += self._red_credit(vid)
             p["end"] = (odo, v_next, hl, g_next)
@@ -489,6 +500,9 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                                      "red": bool(code[m] == RED and not crossed[m] and not committed[m]),
                                      "phi": float(phi[m]), "link": int(links[m]), "red_active": bool(red_active[m]),
                                      "permitted": bool(links[m] >= 0 and state_now[int(links[m])] == "g"),
+                                     "cbf_lowered": bool(info["intervened"][m]),
+                                     "room": float(packed_room(cfg, gap=np.array([gp[m]]), has_lead=np.array([hl[m]]),
+                                                               d_stop=np.array([d_stop[m]]))[0]),
                                      "state": obs["state_string"], "prev_state": self._prev_state_string}
 
         self._prev_state_string = obs["state_string"]
@@ -553,7 +567,8 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         steps = s["lower_steps"]
         policy_steps = steps - s["lower_random_steps"]
         a_mean = ratio(s["a_raw_sum"], policy_steps)
-        parts = [s[f"r_lower_{t}_sum"] for t in ("energy", "distance", "intervention", "headway", "goal", "standstill")]
+        parts = [s[f"r_lower_{t}_sum"] for t in ("energy", "distance", "intervention", "headway", "goal", "standstill",
+                                                 "closing")]
         out = {
             # CBF reliance: how often (any size, and above 0.1 / 0.5 m/s^2) and how much
             "cbf_corr_per_step": ratio(s["cbf_corr_sum"], steps),
@@ -575,6 +590,9 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             "mean_goal_overshoot": ratio(s["goal_overshoot_sum"], s["goal_count"]),
             # standing without right-of-way: share of those steps with room to spare, and the mean room
             "stand_gap_share": ratio(s["stand_gap_steps"], s["stand_red_steps"]),
+            # share of controlled steps whose acceleration the CBF / SUMO finally set (last_word_*)
+            "last_word_cbf_rate": ratio(s["last_word_cbf"], s["last_word_steps"]),
+            "last_word_sumo_rate": ratio(s["last_word_sumo"], s["last_word_steps"]),
             "mean_stand_excess": ratio(s["stand_excess_sum"], s["stand_red_steps"]),
             "upper_decision_ms_mean": ratio(s["upper_decision_ms_sum"], s["upper_decision_count"]),
             "lower_act_ms_mean": ratio(s["lower_act_ms_sum"], s["lower_act_count"]),

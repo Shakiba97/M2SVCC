@@ -16,7 +16,7 @@ class CBFParams:
     dt: float = 0.5
     gamma_c: float = 0.5
     b_max: float = 5.0
-    d_s: float = 0.5
+    d_s: float = 1.0
     tau_h: float = 1.0
     d_0: float = 2.0
     a_max: float = 3.0

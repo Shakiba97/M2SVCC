@@ -12,7 +12,7 @@ import hrl  # noqa: E402,F401  (sys.path setup)
 from hac_config import HACConfig  # noqa: E402
 from hrl.env.demand import (APPROACHES, BIKE_TOTAL_PER_GAMMA, DIAG_WALKS, MOVES, PED_TOTAL_PER_GAMMA,  # noqa: E402
                             SIDE_PATHS, profile, sample_demand, total_cap, uniform_demand, write_routes)
-from hrl.runner import _cell, episode_demand, eval_demand  # noqa: E402
+from hrl.runner import _cell, episode_demand, episode_traffic, eval_demand, make_paras  # noqa: E402
 
 REPO_HEADER = """<routes>
     <vType id="cars" accel="3" decel="5" sigma="1" length="5" minGap="2" maxSpeed="13"/>
@@ -132,6 +132,102 @@ def test_strip_ssm():
     out = strip_ssm(text)
     assert "ssm" not in out and '<vType id="cars" accel="2.6">' in out and '<vehicle id="WE_0"/>' in out
     assert strip_ssm(out) == out
+
+
+def test_train_traffic_mix():
+    # Every train_repo_every-th training episode has the repo's asymmetric traffic, volumes scaled in
+    # train_repo_veh_scale, rotated 0-3 approaches: rotation 0 = the repo generator (demand None, a
+    # scale), 1-3 = repo_like_demand; the other episodes are the sampled ones, unchanged; Stage 0 never mixes.
+    cfg = HACConfig(train_mix="repo")
+    n = cfg.train_repo_every
+    eps = [episode_traffic(cfg, "train", ep) for ep in range(60 * n)]
+    rot = []
+    for ep, (ped, bike, demand, scale) in enumerate(eps):
+        if ep % n == n - 1:
+            assert ped in cfg.ped_demand_levels
+            if demand is None:
+                rot.append(0)
+                assert cfg.train_repo_veh_scale[0] <= scale <= cfg.train_repo_veh_scale[1]
+            else:
+                assert scale is None and demand.info["cell"].startswith("repo_rot")
+                rot.append(int(demand.info["cell"][-1]))
+        else:
+            assert scale is None and demand.info == episode_demand(cfg, "train", ep)[2].info
+    assert set(rot) == {0, 1, 2, 3}                                      # every orientation is trained
+    again = [episode_traffic(cfg, "train", ep) for ep in range(60 * n)]
+    assert [(e[3], e[2].info if e[2] is not None else None) for e in eps] == \
+           [(e[3], e[2].info if e[2] is not None else None) for e in again]
+    assert all(episode_traffic(cfg, "stage0", ep)[3] is None for ep in range(3 * n))
+    assert all(episode_traffic(HACConfig(train_mix="repo", train_repo_every=0), "train", ep)[3] is None for ep in range(3 * n))
+    assert all(episode_traffic(HACConfig(train_mix="repo", train_repo_rotate=False), "train", ep)[2] is None
+               for ep in range(n - 1, 30 * n, n))
+    base, scaled = make_paras(cfg, 1, 0.04), make_paras(cfg, 1, 0.04, veh_scale=1.25)
+    for k in ("vol_we_main", "vol_ns_main"):
+        assert np.allclose(np.array(scaled["depart_rate"][k]), 1.25 * np.array(base["depart_rate"][k]))
+
+
+def test_repo_like_demand_rotations():
+    # Rotation 0 reproduces the repo generator's car rates (heavy through W and S; W and N turns at
+    # ratio x the heavy rate, S and E at ratio x the light one, a linear ramp low -> high); each
+    # rotation moves every role one approach on, so each approach is the heavy-through-heavy-turn one once.
+    from hrl.env.demand import MOVES, repo_like_demand
+    cfg = HACConfig()
+    low, high, ratio, s = 400.0, 600.0, 1 / 6, 1.2
+    p = make_paras(cfg, 1, 0.04, veh_scale=s)
+    d0 = repo_like_demand(cfg, 0, s, 0.04, 0.02, low, high, ratio)
+    rate = {"WE": p["depart_rate"]["vol_we_main"], "EW": p["depart_rate"]["vol_ew_main"],
+            "NS": p["depart_rate"]["vol_ns_main"], "SN": p["depart_rate"]["vol_sn_main"]}
+    for r in ("WE", "EW", "NS", "SN"):
+        assert np.allclose(d0.cars[r], rate[r])
+    for r, src in (("WN", "WE"), ("WS", "WE"), ("NE", "WE"), ("NW", "WE"), ("ES", "EW"), ("EN", "EW"), ("SW", "EW"), ("SE", "EW")):
+        assert np.allclose(d0.cars[r], np.array(rate[src]) * ratio)
+    heavy_both = []
+    for k in range(4):
+        d = repo_like_demand(cfg, k, s, 0.04, 0.02, low, high, ratio)
+        peak = {a: (d.cars[MOVES[a]["through"]][-1], d.cars[MOVES[a]["left"]][-1]) for a in "WSEN"}
+        heavy_both.append([a for a, (t, l) in peak.items() if t > 0.9 * high * s and l > 0.9 * ratio * high * s])
+    assert heavy_both == [["W"], ["S"], ["E"], ["N"]]
+
+
+def test_skewed_mix():
+    # Default mix (train_mix "skewed"): every train_repo_every-th training episode is skewed_demand: one
+    # busy approach or two busy neighbours, each with a heavy through and a heavy left, the others quiet;
+    # its single-approach phase then saves >= 15% of the busy axis's green, while the repo traffic gives
+    # 9% (W-E) and 0% (S-N). Every approach is busy in some episodes; the sampled episodes are unchanged;
+    # the same episode gives the same traffic; "repo" is still reachable; a wrong name is refused.
+    from hrl.env.demand import AXES, MOVES, repo_like_demand, single_approach_gain
+    cfg = HACConfig()
+    assert cfg.train_mix == "skewed" and cfg.episodes == 450
+    g = single_approach_gain(repo_like_demand(cfg, 0, 1.0, 0.04, 0.02, 400.0, 600.0, 1 / 6))
+    assert abs(g["WE"] - 0.091) < 0.005 and abs(g["SN"]) < 1e-9
+    n = cfg.train_repo_every
+    busy_seen, kinds = set(), set()
+    for ep in range(150 * n):
+        ped, bike, d, scale = episode_traffic(cfg, "train", ep)
+        if ep % n != n - 1:
+            assert scale is None and d.info == episode_demand(cfg, "train", ep)[2].info
+            continue
+        assert scale is None and ped in cfg.ped_demand_levels and d.info["cell"].startswith("skew")
+        busy = d.info["cell"].split("_")[1]
+        kinds.add(len(busy))
+        busy_seen |= set(busy)
+        if len(busy) == 2:                                   # neighbours: one on each axis
+            assert [busy[0] in ax for ax in AXES] != [busy[1] in ax for ax in AXES]
+        k = int(np.argmax(np.sum([d.cars[MOVES[a]["through"]] for a in "WSEN"], axis=0)))
+        t = max(d.cars[MOVES[a]["through"]][k] for a in busy)
+        l = max(d.cars[MOVES[a]["left"]][k] for a in busy)
+        for q in set("WSEN") - set(busy):                    # quiet: <= 25% of a busy approach's rates
+            assert d.cars[MOVES[q]["through"]][k] <= 0.25 * t + 1e-6 and d.cars[MOVES[q]["left"]][k] <= 0.25 * l + 1e-6
+        for a in busy:
+            ax = next("".join(x) for x in AXES if a in x)
+            assert d.info["single_gain"][ax] >= 0.15, (ep, d.info)
+    assert busy_seen == set("WSEN") and kinds == {1, 2}
+    assert episode_traffic(cfg, "train", n - 1)[2].info == episode_traffic(cfg, "train", n - 1)[2].info
+    try:
+        episode_traffic(HACConfig(train_mix="nope"), "train", n - 1)
+        raise AssertionError("a wrong train_mix must be refused")
+    except ValueError:
+        pass
 
 
 if __name__ == "__main__":
