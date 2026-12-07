@@ -32,13 +32,15 @@ import numpy as np
 
 from .lower.reward import (goal_potential, lower_step_reward, packed_room, red_distance_credit, standstill_excess,
                            window_goal_reward)
+from .lower.reference import reference_accel
 from .lower.state import lower_obs
 from .safety.cbf import B_SPEED, BOUND_NAMES, CBFParams, can_stop, cbf_filter, h_green, red_activation
 from .upper.decision import UpperDecisionMixin
 from .upper.masking import PhaseTracker
 from .upper.option import Option
-from .upper.reward import new_delay_cost_terms, upper_cost_terms, wait_cost_rate
+from .upper.reward import new_delay_cost_terms, ped_wait_cost_rate, upper_cost_terms, wait_cost_rate
 from .upper.signal_plan import GREEN, RED, YELLOW, char_code
+from .upper.state import phase_demand
 from .world_model.planner import WorldModelPlanner
 from .world_model.rollout import TYPE_BIKE
 
@@ -70,7 +72,7 @@ EXTRA_COUNTS = (
     # lower reward by term, as signed contributions (lower/reward.py); r_lower_sum = their sum
     # + red_credit_sum when cfg.red_distance_credit
     "r_lower_energy_sum", "r_lower_distance_sum", "r_lower_intervention_sum", "r_lower_headway_sum",
-    "r_lower_goal_sum", "r_lower_standstill_sum", "r_lower_closing_sum",
+    "r_lower_goal_sum", "r_lower_standstill_sum", "r_lower_closing_sum", "r_lower_halt_sum", "halts_short",
     # CAVs standing without right-of-way (step 1, lower/reward.py standstill_excess): steps, steps
     # with room past what a stopped queue needs, and that room summed [m], counted with w_stand = 0 too
     "stand_red_steps", "stand_gap_steps", "stand_excess_sum",
@@ -81,8 +83,10 @@ EXTRA_COUNTS = (
     # window-end targets (step 2)
     "goal_overshoot_sum", "goal_reached",
     # upper reward by term (upper/decision.py _finish_option): cost integrals and penalties
-    "upper_cost_veh", "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "upper_switch_penalty",
-    "upper_cbf_penalty",
+    "upper_cost_veh", "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "upper_cost_ped_wait",
+    "upper_switch_penalty", "upper_cbf_penalty",
+    # longest current pedestrian wait at a served crossing [s] (a maximum, not a sum)
+    "ped_wait_max_now",
     # how each phase was chosen (masked_decisions counts the forced ones)
     "decisions_policy", "decisions_random",
     # compute time of a decision (phase choice + world-model targets) and of a lower step (actor + CBF)
@@ -91,6 +95,14 @@ EXTRA_COUNTS = (
     # world model, scored at each option's end against what SUMO did (_score_wm_prediction)
     "wm_pos_err_hdv_sum", "wm_pos_err2_hdv_sum", "wm_pos_n_hdv", "wm_pos_err_bike_sum", "wm_pos_err2_bike_sum",
     "wm_pos_n_bike", "wm_queue_err_sum", "wm_queue_abs_err_sum", "wm_queue_n", "wm_pred_options",
+    # the same for cyclists in car lanes (shared with CAVs) and in bike lanes
+    "wm_pos_err_bike_shared_sum", "wm_pos_err2_bike_shared_sum", "wm_pos_n_bike_shared",
+    "wm_pos_err_bike_lane_sum", "wm_pos_err2_bike_lane_sum", "wm_pos_n_bike_lane",
+    # phase prediction (planner._plan_sequence) scored against the phases then chosen: the phase
+    # predicted for the next window (2) and the one after (3), against holding the current phase;
+    # and the pedestrians predicted to wait at each served crossing at the next decision
+    "phase_pred2_n", "phase_pred2_hit", "phase_hold2_hit", "phase_pred3_n", "phase_pred3_hit", "phase_hold3_hit",
+    "ped_pred_n", "ped_pred_abs_err_sum", "ped_pred_err_sum", "ped_pred_actual_sum",
 )
 
 
@@ -140,7 +152,12 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         self.stats["min_gap"] = np.inf
         self._last_cost = (0.0, 0.0, 0.0)
         self._last_wait = 0.0
+        self._last_ped_wait = 0.0
         self._lane_wait = np.zeros(len(plan.lane_ids))   # each car lane's longest current wait [s]
+        self._ped_wait = {}          # each crossing's longest current pedestrian wait [s]
+        self._ped_forecast = None    # pedestrian arrivals per crossing and coming 5 s step (cfg.wm_ped_forecast)
+        self._seq_pred = None        # this decision's phase prediction (planner._plan_sequence)
+        self._pred_hist = []         # the last two decisions' _seq_pred
         self.losses = {}             # value of each SAC diagnostic at the episode's last update
         self._loss_sum, self._loss_n = {}, {}    # their sums and counts over the episode's updates
         self.wm_pred = None          # the current option's world-model prediction (planner.compute_targets)
@@ -177,15 +194,16 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         lane's predicted halting count against q (halting road users before the line). The
         rollout has no arrivals, so the halting count error is expected to lean negative."""
         pred, s = self.wm_pred, self.stats
-        for vid, (x_pred, vtype) in pred["x"].items():
+        for vid, (x_pred, vtype, in_bike_lane) in pred["x"].items():
             i = obs["index"].get(vid)
             if i is None or vid in teleported:
                 continue
-            g = "bike" if vtype == TYPE_BIKE else "hdv"
+            groups = ("bike", "bike_lane" if in_bike_lane else "bike_shared") if vtype == TYPE_BIKE else ("hdv",)
             e = x_pred - float(obs["x"][i])
-            s[f"wm_pos_err_{g}_sum"] += e
-            s[f"wm_pos_err2_{g}_sum"] += e * e
-            s[f"wm_pos_n_{g}"] += 1
+            for g in groups:
+                s[f"wm_pos_err_{g}_sum"] += e
+                s[f"wm_pos_err2_{g}_sum"] += e * e
+                s[f"wm_pos_n_{g}"] += 1
         e = pred["halting"] - np.asarray(q, float)
         s["wm_queue_err_sum"] += float(e.sum())
         s["wm_queue_abs_err_sum"] += float(np.abs(e).sum())
@@ -212,8 +230,9 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         if warmup:
             s["lower_random_steps"] += len(zone_ids)
         else:
-            lo = self.lower      # back to the tanh output y (lower/sac.py _to_accel)
-            y = np.where(a_raw < lo.a_center, (a_raw - lo.a_center) / lo.a_neg, (a_raw - lo.a_center) / lo.a_pos)
+            lo = self.lower      # back to the tanh output y (lower/sac.py _to_accel) of the SAC's own output
+            a_pol = getattr(self, "_a_pol", a_raw)
+            y = np.where(a_pol < lo.a_center, (a_pol - lo.a_center) / lo.a_neg, (a_pol - lo.a_center) / lo.a_pos)
             s["a_raw_sum"] += float(a_raw.sum())
             s["a_raw_sq_sum"] += float((a_raw ** 2).sum())
             s["a_raw_saturated"] += int((np.abs(y) > SATURATED).sum())
@@ -221,17 +240,19 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         s["lower_act_ms_max"] = max(s["lower_act_ms_max"], ms)
         s["lower_act_count"] += 1
 
-    def _add_upper_cost(self, opt, cost, wait=0.0):
-        """Add one step of the per-second upper cost terms (veh, ped, bike) and of the
-        starvation charge (upper/reward.py wait_cost_rate) to option opt."""
+    def _add_upper_cost(self, opt, cost, wait=0.0, ped_wait=0.0):
+        """Add one step of the per-second upper cost terms (veh, ped, bike) and of the car-lane and
+        pedestrian starvation charges (upper/reward.py wait_cost_rate, ped_wait_cost_rate) to option opt."""
         veh, ped, bike = cost
         self._last_cost = (veh, ped, bike)
         self._last_wait = wait
+        self._last_ped_wait = ped_wait
         dt = self.cfg.dt
         opt.veh_int += veh * dt
         opt.ped_int += ped * dt
         opt.bike_int += bike * dt
         opt.wait_int += wait * dt
+        opt.ped_wait_int += ped_wait * dt
 
     def _zone(self, obs):
         """Indices of RL-controlled CAVs: within control_range before the line, and with
@@ -248,7 +269,8 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         cfg, dt = self.cfg, self.cfg.dt
         self._network_state = network_state
         obs = env.observe()
-        ped_counts, ped_delays, ped_gained = env.pedestrian_stats(network_state)
+        ped_counts, ped_delays, ped_gained, self._ped_wait = env.pedestrian_stats(network_state)
+        self._ped_forecast = env.pedestrian_forecast(network_state) if cfg.wm_ped_forecast else None
         q, n_lane, d_lane, vlane = env.lane_stats(obs)
         bq, bn, bd = env.bike_stats(obs)
         zone = self._zone(obs)
@@ -256,6 +278,10 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         wait_rate, wait_max, self._lane_wait = wait_cost_rate(cfg, obs["lane"], obs["x"], obs["wait"],
                                                               len(self.plan.lane_ids))
         self.stats["veh_wait_max"] = max(self.stats["veh_wait_max"], wait_max)
+        ped_wait_rate, ped_wait_now = ped_wait_cost_rate(cfg, self._ped_wait, self.plan.served_crossings)
+        if cfg.ped_wait_slope <= 0:            # README Departures 17: off
+            ped_wait_rate = 0.0
+        self.stats["ped_wait_max_now"] = max(self.stats["ped_wait_max_now"], ped_wait_now)
         has, gap, vl, al = env.leaders(obs, zone_ids)
         lead = {vid: (has[n], gap[n], vl[n], al[n]) for n, vid in enumerate(zone_ids)}
         if len(gap) and has.any():
@@ -321,8 +347,9 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             rewards[vid] = float(r[0])
             if np.isfinite(rewards[vid]):       # as r_lower_sum, which skips non-finite rewards
                 for term, sign in (("energy", -1), ("distance", 1), ("intervention", -1), ("headway", -1),
-                                   ("standstill", -1), ("closing", 1)):
+                                   ("standstill", -1), ("closing", 1), ("halt", -1)):
                     self.stats[f"r_lower_{term}_sum"] += sign * float(parts[term][0])
+                self.stats["halts_short"] += int(parts["halt"][0] > 0)    # README Departures 25
             if not p["gated"] and v_next < cfg.v_stand and x_next < 0:
                 ex = float(standstill_excess(cfg, gated=np.array([False]), v_next=np.array([v_next]),
                                              gap_next=np.array([g_next]), has_lead_next=np.array([hl]),
@@ -343,7 +370,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         if cfg.upper_delay_charge == "new" and self.option is not None:
             lane_rate, bike_rate = env.new_delay_rates(obs)
             self._add_upper_cost(self.option, new_delay_cost_terms(
-                lane_rate, [ped_gained[c] for c in self.plan.crossing_ids], bike_rate), wait_rate)
+                lane_rate, [ped_gained[c] for c in self.plan.crossing_ids], bike_rate), wait_rate, ped_wait_rate)
 
         # (2) option boundary: window-end targets, upper transition, new decision
         if self.option is None or self.option.done:
@@ -363,8 +390,14 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                         self.stats["goal_reached"] += int(short[0] <= GOAL_TOL and over <= GOAL_TOL)
                 if self.wm_pred is not None:
                     self._score_wm_prediction(obs, q, env.teleported)
+            pdem = None
+            if cfg.upper_state_phase_demand:      # README Departures 24
+                before = obs["x"] < 0
+                pdem = phase_demand(cfg, self.plan, link=obs["link"][before], v=obs["v"][before],
+                                    bike=obs["is_bike"][before], ped_counts=ped_counts, lane_wait=self._lane_wait,
+                                    ped_wait=self._ped_wait, extra_bikes=env.junction_cyclist_links())
             s_up = self._upper_state(self.tracker, q, n_lane, d_lane, vlane, ped_counts, ped_delays, bq, bn, bd,
-                                     lane_wait=self._lane_wait)
+                                     lane_wait=self._lane_wait, ped_wait=self._ped_wait, phase_dem=pdem)
             mask = self.tracker.mask()
             if self.tracker.maxed_out and mask[self.tracker.k] == 0:    # cfg.max_green forces a change
                 self.stats["max_green_outs"] += 1
@@ -373,6 +406,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             # world-model targets), without the transition storage and SAC updates above.
             t_dec = time.perf_counter()
             k = self._select_phase(s_up, mask, obs, ped_counts, ped_delays)
+            self._score_phase_prediction(k, ped_counts)
             src = self._choice[1]
             if src != "forced":      # forced choices are masked_decisions; a teacher adds its own sources
                 self.stats[f"decisions_{src}"] = self.stats.get(f"decisions_{src}", 0) + 1
@@ -381,9 +415,13 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                 self.stats["phase_changes"] += 1
             self.option = Option(k=k, schedule=sched, n_clear=n_clear, s_upper=s_up, mask=mask,
                                  teacher_k=self._choice[0], source=self._choice[1])
+            self._seq_pred = None
+            self._green_at = {}
             self.option.targets, self.option.red_caps = self.compute_targets(obs, ped_counts, ped_delays, k, sched,
                                                                              n_clear, zone)
+            self.option.green_at = self._green_at
             ms = (time.perf_counter() - t_dec) * 1000.0
+            self._pred_hist = (self._pred_hist + [self._seq_pred])[-2:]     # for _score_phase_prediction
             self.stats["upper_decision_ms_sum"] += ms
             self.stats["upper_decision_ms_max"] = max(self.stats["upper_decision_ms_max"], ms)
             self.stats["upper_decision_count"] += 1
@@ -434,9 +472,18 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             ra = red_active
             self.stats["red_active_steps"] += int(ra.sum())
             self.stats["red_cannot_stop_steps"] += int((d_stop[ra] < v[ra] ** 2 / (2 * self.cbf.b_max)).sum())
+        # lower_action_range "residual" (README Departures 22): the reference driver's acceleration, the
+        # base the policy's correction is added to and one more input of S_lower
+        residual = self.lower.action_range == "residual"
+        a_ref = None
+        if residual:
+            t_green = np.array([opt.green_at.get(vid, np.nan) - opt.ptr * dt for vid in zone_ids], float)
+            a_ref = reference_accel(cfg, v=v, d_stop=d_stop, has_lead=hl, gap=gp, v_lead=vlp, red_active=red_active,
+                                    t_to_green=t_green)
         vec = lower_obs(cfg, n_phases=self.plan.n_phases, tau_norm=self.tau_norm, d_stop=d_stop, v=v, gap=gp,
                         has_lead=hl, v_lead=vlp, a_lead=alp, phase_k=opt.k, tau_win=tau_win,
-                        g_lane=gated.astype(float), u_goal=u_goal, ds_ref=ds_ref, is_ev=is_ev, g_next=g_next)
+                        g_lane=gated.astype(float), u_goal=u_goal, ds_ref=ds_ref, is_ev=is_ev, g_next=g_next,
+                        a_ref=a_ref)
         phi = goal_potential(cfg, u_goal=u_goal, ds_ref=ds_ref, v_ego=v, tau_win=tau_win) if n else np.zeros(0)
 
         # (4) store last step's transitions. One non-finite reward or state in B_lower turns the
@@ -456,7 +503,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                 if not (np.isfinite(r) and np.isfinite(p["vec"]).all() and np.isfinite(s2).all()):
                     self.stats["nonfinite_transitions"] += 1
                     continue
-                S.append(p["vec"]); A.append([p["a_raw"]]); R.append(r)
+                S.append(p["vec"]); A.append([p["a_pol"]]); R.append(r)    # the SAC's own output
                 S2.append(s2); D.append(float(done))
             if S:
                 self.lower.buffer.add_batch(s=S, a=A, r=R, s2=S2, done=D)
@@ -475,9 +522,13 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             t_act = time.perf_counter()
             warmup = self.training and self.lower.buffer.size < cfg.lower_warmup_transitions
             if warmup:
-                a_raw = self.lower.random_action(n)
+                a_pol = self.lower.random_action(n)
             else:
-                a_raw = self.lower.act(vec, deterministic=not self.training)
+                a_pol = self.lower.act(vec, deterministic=not self.training)
+            # a_pol: the SAC's output, stored in B_lower; a_raw: the acceleration it asks for (with
+            # "residual" the correction added to the reference driver's), filtered by the CBF
+            a_raw = np.clip(a_ref + a_pol, cfg.a_min, cfg.a_max) if residual else a_pol
+            self._a_pol = a_pol
             a_star, info = cbf_filter(a_raw, v, d_stop, red_active, hl, gp, vlp, alp, self.cbf)
             self._log_action(zone_ids, a_raw, a_star, info, warmup, prev_pending,
                              (time.perf_counter() - t_act) * 1000.0)
@@ -494,7 +545,8 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             self.stats["cbf_raised"] += int(info["raised"].sum())
             for m, vid in enumerate(zone_ids):
                 i = zone[m]
-                self.pending[vid] = {"vec": vec[m], "a_raw": float(a_raw[m]), "a_star": float(a_star[m]),
+                self.pending[vid] = {"vec": vec[m], "a_raw": float(a_raw[m]), "a_pol": float(a_pol[m]),
+                                     "a_star": float(a_star[m]),
                                      "v": float(v[m]), "odo": float(obs["odo"][i]), "x": float(x[m]),
                                      "gated": bool(gated[m]), "is_ev": bool(is_ev[m]),
                                      "red": bool(code[m] == RED and not crossed[m] and not committed[m]),
@@ -518,7 +570,8 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         if cfg.upper_delay_charge != "new":
             crossings = self.plan.crossing_ids
             self._add_upper_cost(opt, upper_cost_terms(n_lane, d_lane, [ped_counts[c] for c in crossings],
-                                                       [ped_delays[c] for c in crossings], bn, bd), wait_rate)
+                                                       [ped_delays[c] for c in crossings], bn, bd), wait_rate,
+                                 ped_wait_rate)
 
         # (8) B_model frame
         if self.model_buffer is not None:
@@ -601,8 +654,38 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         }
         for b in BOUND_NAMES[:B_SPEED]:
             out[f"cbf_corr_per_intervention_{b}"] = ratio(s[f"cbf_corr_{b}_sum"], s[f"cbf_interventions_{b}"])
-        for g in ("hdv", "bike"):
+        for g in ("hdv", "bike", "bike_shared", "bike_lane"):
             n = s[f"wm_pos_n_{g}"]
             out[f"wm_online_{g}_pos_bias"] = ratio(s[f"wm_pos_err_{g}_sum"], n)
             out[f"wm_online_{g}_pos_rmse"] = float(np.sqrt(s[f"wm_pos_err2_{g}_sum"] / n)) if n else float("nan")
+        for w in (2, 3):
+            out[f"phase_pred{w}_acc"] = ratio(s[f"phase_pred{w}_hit"], s[f"phase_pred{w}_n"])
+            out[f"phase_hold{w}_acc"] = ratio(s[f"phase_hold{w}_hit"], s[f"phase_pred{w}_n"])
+        out["ped_pred_mae"] = ratio(s["ped_pred_abs_err_sum"], s["ped_pred_n"])
+        out["ped_pred_bias"] = ratio(s["ped_pred_err_sum"], s["ped_pred_n"])
+        out["ped_pred_actual_mean"] = ratio(s["ped_pred_actual_sum"], s["ped_pred_n"])
         return out
+
+    def _score_phase_prediction(self, k, ped_counts):
+        """Score the phase predictions of the last two decisions against phase k chosen now: the
+        one made a decision ago predicted this window (2), the one before it this window as its
+        window 3; holding the phase then in force is the naive alternative. Also each served
+        crossing's predicted waiting pedestrians (from a decision ago) against ped_counts now."""
+        s, hist = self.stats, self._pred_hist
+        if len(hist) >= 1 and hist[-1] is not None:
+            p = hist[-1]
+            s["phase_pred2_n"] += 1
+            s["phase_pred2_hit"] += int(p["k"][0] == k)
+            s["phase_hold2_hit"] += int(p["k_now"] == k)
+            for c in self.plan.served_crossings:
+                if c in p["peds"]:
+                    e = float(p["peds"][c]) - float(ped_counts.get(c, 0))
+                    s["ped_pred_n"] += 1
+                    s["ped_pred_err_sum"] += e
+                    s["ped_pred_abs_err_sum"] += abs(e)
+                    s["ped_pred_actual_sum"] += float(ped_counts.get(c, 0))
+        if len(hist) >= 2 and hist[-2] is not None and len(hist[-2]["k"]) > 1:
+            p = hist[-2]
+            s["phase_pred3_n"] += 1
+            s["phase_pred3_hit"] += int(p["k"][1] == k)
+            s["phase_hold3_hit"] += int(p["k_now"] == k)

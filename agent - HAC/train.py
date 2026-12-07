@@ -45,7 +45,7 @@ LOG_FIELDS = ["episode", "seed", "ped_gamma", "bike_gamma", "sim_steps", "wall_s
               "hard_brake_rate", "jerk_abs_mean",
               # lower level: reward per CAV-step and by term, targets, raw actions, SAC diagnostics
               "r_lower_per_step", "r_lower_energy_sum", "r_lower_distance_sum", "r_lower_intervention_sum",
-              "r_lower_headway_sum", "r_lower_goal_sum", "r_lower_standstill_sum", "r_lower_closing_sum",
+              "r_lower_headway_sum", "r_lower_goal_sum", "r_lower_standstill_sum", "r_lower_closing_sum", "r_lower_halt_sum", "halts_short",
               "r_lower_intervention_share",
               "goal_reached_share", "mean_goal_overshoot", "stand_gap_share", "mean_stand_excess",
               "last_word_cbf_rate", "last_word_sumo_rate", "last_word_cbf", "last_word_sumo", "last_word_sumo_after_cbf",
@@ -53,11 +53,16 @@ LOG_FIELDS = ["episode", "seed", "ped_gamma", "bike_gamma", "sim_steps", "wall_s
               "lower_pi_loss", "lower_q_mean", "lower_entropy", "lower_updates",
               # upper level: reward by term, weights, how phases were chosen, SAC diagnostics
               "upper_cost_veh", "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "veh_wait_max",
+              "upper_cost_ped_wait", "ped_wait_max_now",
               "upper_switch_penalty", "upper_cbf_penalty",
               "weight_veh", "weight_ped", "weight_bike", "decisions_policy", "decisions_random", "upper_pi_loss",
               "upper_q_mean", "upper_entropy_ratio", "upper_updates", "max_green_outs", "upper_nonfinite_rows", "wm_nonfinite_targets",
               # world model: online error at each option's end, and the episode's held-out check
               "wm_online_hdv_pos_rmse", "wm_online_hdv_pos_bias", "wm_online_bike_pos_rmse", "wm_online_bike_pos_bias",
+              "wm_online_bike_shared_pos_rmse", "wm_online_bike_lane_pos_rmse", "wm_val_bike_shared_pos_rmse_10s",
+              "wm_val_bike_lane_pos_rmse_10s",
+              # phase prediction scored against the phases then chosen, and predicted waiting pedestrians
+              "phase_pred2_acc", "phase_hold2_acc", "phase_pred3_acc", "phase_hold3_acc", "ped_pred_mae", "ped_pred_bias",
               "wm_online_queue_mae", "wm_online_queue_bias", "wm_pred_options", "wm_val_hdv_pos_rmse_5s",
               "wm_val_hdv_pos_rmse_10s", "wm_val_hdv_pos_rmse_15s", "wm_val_hdv_speed_rmse_10s",
               "wm_val_hdv_pos_rmse_10s_backbone", "wm_val_bike_pos_rmse_10s", "wm_val_bike_pos_rmse_10s_backbone",

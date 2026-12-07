@@ -1,7 +1,8 @@
 """Upper reward terms (Sec. 7.1).
 
-r_upper = -scale [alpha r_veh + beta r_ped + gamma r_bike + switch_cost 1(phase changed)]
-          - lambda_cbf sum (a_raw - a*)^2
+r_upper = -scale [alpha (r_veh + wait) + beta (r_ped + ped_wait) + gamma r_bike
+                  + switch_cost 1(phase changed)] - lambda_cbf sum (a_raw - a*)^2
+(wait, ped_wait: the car-lane and pedestrian starvation charges, README Departures 10 and 17)
 is assembled in upper/decision.py (UpperDecisionMixin._finish_option) from these per-second
 terms, integrated over the option in hac_loop.py. By default lambda_cbf = 0 and switch_cost = 0;
 a positive switch_cost charges every phase change, like the MPC's f_transit (README Departures).
@@ -43,6 +44,18 @@ def wait_cost_rate(cfg, lane, x, wait, n_car_lanes):
         np.maximum.at(lane_wait, lane[m], wait[m])
     charge = np.minimum(cfg.wait_slope * np.maximum(0.0, lane_wait - cfg.wait_grace), cfg.wait_cap)
     return float(charge.sum()), float(lane_wait.max()) if n_car_lanes else 0.0, lane_wait
+
+
+def ped_wait_cost_rate(cfg, ped_longest, crossings):
+    """Pedestrian starvation charge per second right now (README Departures 17): per crossing m in
+    crossings (the served ones), min(ped_wait_slope * max(0, W_m - ped_wait_grace), ped_wait_cap),
+    W_m the longest current wait of the pedestrians waiting for it (SUMOEnv.pedestrian_stats), in
+    waiting pedestrians' worth per second. Returns (charge, max_m W_m)."""
+    w = np.array([ped_longest.get(c, 0.0) for c in crossings], float)
+    if not len(w):
+        return 0.0, 0.0
+    charge = np.minimum(cfg.ped_wait_slope * np.maximum(0.0, w - cfg.ped_wait_grace), cfg.ped_wait_cap)
+    return float(charge.sum()), float(w.max())
 
 
 def upper_cost_terms(lane_n, lane_d, ped_n, ped_d, bike_n=None, bike_d=None):

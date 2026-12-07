@@ -134,6 +134,61 @@ def test_strip_ssm():
     assert strip_ssm(out) == out
 
 
+def test_cut_ped_demand():
+    # cfg.ped_demand_end (README Departures 16): pedestrian flows end at t_end, later ones go;
+    # cars and cyclists are untouched; a second pass changes nothing.
+    from hrl.env.sumo_env import cut_ped_demand
+    text = ('<flow id="WE-bike_0" begin="0" end="900" period="exp(0.01)"/>\n'
+            '<personFlow id="person_WE_s" begin="0" end="900" period="exp(0.06)" departPos="100">\n'
+            '    <walk edges="a b"/>\n</personFlow>\n'
+            '<personFlow id="ped_600_750_0" begin="600" end="750" period="exp(0.02)" departPos="100"><walk edges="c"/></personFlow>\n'
+            '<personFlow id="ped_750_900_0" begin="750" end="900" period="exp(0.02)" departPos="100"><walk edges="c"/></personFlow>\n'
+            '<personFlow id="ped_0_150_0" begin="0" end="150" period="exp(0.02)" departPos="100"><walk edges="c"/></personFlow>\n'
+            '<vehicle id="WE_0" depart="800"/>\n')
+    out = cut_ped_demand(text, 700.0)
+    assert '<flow id="WE-bike_0" begin="0" end="900"' in out and '<vehicle id="WE_0" depart="800"/>' in out
+    assert 'id="person_WE_s" begin="0" end="700"' in out and '<walk edges="a b"/>' in out
+    assert 'id="ped_600_750_0" begin="600" end="700"' in out and "ped_750_900_0" not in out
+    assert 'id="ped_0_150_0" begin="0" end="150"' in out
+    assert cut_ped_demand(out, 700.0) == out
+
+
+def test_cut_bike_demand():
+    # cfg.bike_demand_end (README Departures 23): cyclist flows end at t_end, later ones go, both the
+    # repo generator's form ('end= "900"', open/close tag) and demand.py's (self-closing, 150 s slots);
+    # car flows, vehicles and pedestrians are untouched; a second pass changes nothing.
+    from hrl.env.sumo_env import cut_bike_demand
+    text = ('<flow id="WE-bike"  begin="0" end= "900" period="exp(0.04)" type="bike" route="WE" departLane="allowed">\n'
+            '    <param key="has.ssm.device" value="true"/>\n</flow>\n'
+            '<flow id="WN-bike_4" begin="600" end="750" period="exp(0.003)" type="bike" route="WN" departLane="2"/>\n'
+            '<flow id="WN-bike_5" begin="750" end="900" period="exp(0.003)" type="bike" route="WN" departLane="2"/>\n'
+            '<flow id="WE-bike_0" begin="0" end="150" period="exp(0.005)" type="bike" route="WE" departLane="1"/>\n'
+            '<flow id="WE_car" begin="0" end="900" period="exp(0.1)" type="cars" route="WE"/>\n'
+            '<personFlow id="ped_0" begin="0" end="900" period="exp(0.02)"><walk edges="c"/></personFlow>\n'
+            '<vehicle id="WE_0" depart="800"/>\n')
+    out = cut_bike_demand(text, 700.0)
+    assert 'id="WE-bike"  begin="0" end= "700"' in out and '<param key="has.ssm.device" value="true"/>' in out
+    assert 'id="WN-bike_4" begin="600" end="700"' in out and "WN-bike_5" not in out
+    assert 'id="WE-bike_0" begin="0" end="150"' in out
+    assert 'id="WE_car" begin="0" end="900"' in out and 'id="ped_0" begin="0" end="900"' in out
+    assert '<vehicle id="WE_0" depart="800"/>' in out
+    assert cut_bike_demand(out, 700.0) == out
+
+
+def test_second_stage_lanes():
+    # Two-stage cyclist lefts (README Departures 23): each via lane maps to the bike lane whose green
+    # releases its second stage (linkIndex2), e.g. the west left waits for the south bike through.
+    import xml.etree.ElementTree as ET
+    from hrl.runner import build_agents
+    plan = build_agents(HACConfig(torch_threads=1))[0]
+    net = ET.parse(plan.scenario.net_file).getroot()
+    n2 = sum(1 for c in net.findall("connection") if c.get("tl") == "1" and c.get("linkIndex2") is not None)
+    assert len(plan.second_stage) == n2 == 4
+    for via, (cont, lane) in plan.second_stage.items():
+        assert via.startswith(":") and cont > 0 and lane in plan.bike_lane_ids and lane.endswith("_1")
+    assert plan.second_stage[":1_23_0"][1] == "3_1_1"        # W left -> link 15, south bike through
+
+
 def test_train_traffic_mix():
     # Every train_repo_every-th training episode has the repo's asymmetric traffic, volumes scaled in
     # train_repo_veh_scale, rotated 0-3 approaches: rotation 0 = the repo generator (demand None, a
@@ -197,7 +252,7 @@ def test_skewed_mix():
     # the same episode gives the same traffic; "repo" is still reachable; a wrong name is refused.
     from hrl.env.demand import AXES, MOVES, repo_like_demand, single_approach_gain
     cfg = HACConfig()
-    assert cfg.train_mix == "skewed" and cfg.episodes == 450
+    assert cfg.train_mix == "skewed" and cfg.episodes == 600      # README Departures 21
     g = single_approach_gain(repo_like_demand(cfg, 0, 1.0, 0.04, 0.02, 400.0, 600.0, 1 / 6))
     assert abs(g["WE"] - 0.091) < 0.005 and abs(g["SN"]) < 1e-9
     n = cfg.train_repo_every

@@ -322,7 +322,7 @@ def build_agents(cfg):
     from .world_model.rollout import LaneWorldModel
     torch.set_num_threads(cfg.torch_threads)
     plan = make_plan(cfg)
-    return (plan, LowerSAC(lower_dim(plan.n_phases), cfg), UpperSAC(upper_dim(cfg, plan), plan.n_phases, cfg),
+    return (plan, LowerSAC(lower_dim(plan.n_phases, cfg.lower_action_range == "residual"), cfg), UpperSAC(upper_dim(cfg, plan), plan.n_phases, cfg),
             LaneWorldModel(cfg))
 
 

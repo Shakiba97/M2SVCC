@@ -23,6 +23,9 @@ def unrolled_loss(model, buffer, items, K, lambda_v):
     forced = (is_cav & tm, tx, tv)
     xs, vs, _ = model.rollout(st, codes, ya, yx, torch.full_like(st.x, BIG), use_glosa=False, forced=forced)
     mask = tm & ~is_cav & st.valid.unsqueeze(0)
+    if model.cfg.wm_bike_residual_shared_only and st.bike_lane is not None:
+        # README Departures 20: cyclists in bike lanes follow the physics model alone and train nothing
+        mask = mask & ~(st.bike_lane & (st.vtype == TYPE_BIKE)).unsqueeze(0)
     if mask.sum() == 0:
         return None
     err = (xs[1:] - tx) ** 2 + lambda_v * (vs[1:] - tv) ** 2
@@ -32,7 +35,7 @@ def unrolled_loss(model, buffer, items, K, lambda_v):
 def train_residuals(model, buffer, cfg, steps, log_every=200, printer=print):
     params = list(model.res_hdv.parameters()) + list(model.res_bike.parameters())
     opt = torch.optim.Adam(params, lr=cfg.wm_lr)
-    index = buffer.sample_index(cfg.wm_K)
+    index = buffer.sample_index(cfg.wm_K, car_lanes_only=cfg.wm_bike_residual_shared_only)
     if not index:
         printer("world model: no HDV/cyclist windows in B_model yet; residuals unchanged")
         return []
@@ -85,7 +88,8 @@ def validate(model, buffer, horizons=(10, 20, 30), n_samples=400, seed=0):
     rng = random.Random(seed)
     items = rng.sample(index, min(n_samples, len(index)))
     report = {}
-    groups = {"hdv": TYPE_HDV, "bike": TYPE_BIKE}
+    # bike_shared / bike_lane: cyclists in car lanes and in bike lanes (README Departures 20)
+    groups = {"hdv": TYPE_HDV, "bike": TYPE_BIKE, "bike_shared": TYPE_BIKE, "bike_lane": TYPE_BIKE}
     for use_res in (False, True):
         acc = {g: {h: {"x": [], "v": []} for h in horizons} for g in groups}
         for start in range(0, len(items), 64):
@@ -93,9 +97,11 @@ def validate(model, buffer, horizons=(10, 20, 30), n_samples=400, seed=0):
             is_cav = (st.vtype == TYPE_CAV).unsqueeze(0).expand_as(tm)
             xs, vs, _ = model.rollout(st, codes, ya, yx, torch.full_like(st.x, BIG), use_glosa=False,
                                       use_residual=use_res, forced=(is_cav & tm, tx, tv))
+            bl = st.bike_lane if st.bike_lane is not None else torch.zeros((st.x.shape[0], 1), dtype=torch.bool)
+            where = {"hdv": True, "bike": True, "bike_shared": ~bl, "bike_lane": bl}
             for g, vtype in groups.items():
                 for h in horizons:
-                    m = tm[h - 1] & (st.vtype == vtype) & st.valid
+                    m = tm[h - 1] & (st.vtype == vtype) & st.valid & where[g]
                     acc[g][h]["x"].append(((xs[h] - tx[h - 1]) ** 2)[m])
                     acc[g][h]["v"].append(((vs[h] - tv[h - 1]) ** 2)[m])
 

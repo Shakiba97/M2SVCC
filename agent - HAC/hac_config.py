@@ -23,7 +23,15 @@ REMOVED_FIELDS = {"yellow_time": _TIMING, "all_red_time": _TIMING,
 class HACConfig:
     # ---------------------------------------------------------------- run
     run_name: str = "phase1"
-    episodes: int = 450     # 300 until 3 Dec; 450 gives the sampled boxes their 300 episodes back next to the mix (README Departures 15)
+    # 300 until 3 Dec; 450 gave the sampled boxes their 300 episodes back next to the mix (README Departures 15);
+    # 600 from 5 Dec: longer training, both levels learning throughout (README Departures 21)
+    episodes: int = 600
+    # Optional: from this training episode on, the upper SAC stops learning (README Departures 21):
+    # it still chooses the phases by sampling its policy, as in training, but adds no transitions and
+    # makes no updates, while the lower SAC and the world model keep learning on a signal policy that
+    # no longer changes. 0 = the upper learns in every episode (the default; the user chose on 6 Dec
+    # 2026 to keep the signal policy learning for all 600 episodes).
+    upper_freeze_after: int = 0
     # Episode ep's seed is its use's block + base_seed + ep: training 0, Stage 0 10000, MPC
     # recording 20000 (hrl/runner.py). The seed sets SUMO's seed and the route generator's
     # random_seed, so every episode has its own vehicles, pedestrians and cyclists. Evaluation uses
@@ -65,6 +73,36 @@ class HACConfig:
     demand_intervals: int = 6                  # time intervals per episode (the repo's 150 s)
     volume_type: str = "asymmetric"
     simulation_duration: int = 900          # s of vehicle/pedestrian demand (repo default)
+    # End of the pedestrian demand [s] (README Departures 16): every pedestrian flow of the route
+    # file stops here (personFlow end; flows that would start later are dropped), in training,
+    # Stage 0 and evaluation, for the HAC and the actuated program alike. Cars and cyclists keep
+    # simulation_duration. With pedestrians until 900 s the last of them was still crossing when the
+    # last car had left, and a waiting pedestrian with no car anywhere is the state the HAC starved
+    # crossings in. On the 30 test traffics (seeds 30000-30009, Low/Med/HighPed) under the actuated
+    # program the last pedestrian finished no later than the last car in 30/30 runs with 700 s
+    # (27/30 with 750, 21/30 with 800, 1/30 with 900); 700 keeps 78% of the pedestrians.
+    # Pedestrians generated before it are the same as without the cut. 0 = until simulation_duration
+    # (the repo's demand, and every run before 5 Dec 2026).
+    ped_demand_end: float = 700.0
+    # Cyclists likewise (README Departures 23, 7 Dec 2026): every cyclist flow ends at bike_demand_end
+    # [s]. In phase7, from episode ~340, 1-14 cyclists were left waiting 15+ min after the last car
+    # had gone (33/600 episodes hit the step cap), the signal policy giving their phase ~0.1%. Under
+    # the actuated program (45 runs: validation seeds 40100-40104 and the 30 test traffics) the last
+    # cyclist finished before the last car in 45/45 runs for any end up to 775 s (43/45 at 800,
+    # 32/45 at 900). 700 as for pedestrians: the slowest cyclist trip (a two-stage left, 252 s) still
+    # ends before the earliest last car (978 s). 0 = until simulation_duration (runs before 7 Dec).
+    bike_demand_end: float = 700.0
+    # Cyclists on the first part of a two-stage left turn, inside the junction before its waiting
+    # point, count in S_upper and r_upper as cyclists of the bike lane whose green releases their
+    # second stage (the lane owning the connection's linkIndex2; README Departures 23). Before 7 Dec
+    # only road users before a stop line counted, so these cyclists were invisible to the signal.
+    count_junction_cyclists: bool = True
+    # Per-phase demand in S_upper (README Departures 24, 7 Dec 2026): for each phase, the road users it
+    # would release now, summed over the links (and crossings) it gives green: cars halting, cars
+    # moving before the line, cyclists halting, pedestrians waiting, and the longest current wait of
+    # its car lanes and crossings (hrl/upper/state.py phase_demand). The lane-by-lane entries stay;
+    # this only adds their per-phase sums, so the critic need not learn which phase serves which lane.
+    upper_state_phase_demand: bool = True
     sumo_gui: bool = False                  # needs HAC_SUMO_BACKEND=traci (libsumo has no GUI)
     # SUMO version for every run that is compared (HAC, MPC, actuated); any other version warns.
     sumo_version: str = "1.26.0"
@@ -159,8 +197,17 @@ class HACConfig:
     #   "symmetric":  a_raw = tanh * a_max (Sec. 3.4), [-3, 3]; corrections below -3 are unavoidable
     #                 but still charged.
     #   "full":       tanh mapped linearly to [a_min, a_max]; y = 0 is a_raw = -0.75.
+    #   "residual":   a correction to the reference driver (README Departures 22): a_raw = a_ref + delta,
+    #                 delta = residual_delta_max * y, a_ref from hrl/lower/reference.py (the world model's
+    #                 CAV reference: IDM behind the leader and, while the red barrier is active, behind the
+    #                 stop line; GLOSA towards the predicted green start). S_lower gets a_ref as one more input.
     # The range is saved with the lower weights; loading a checkpoint switches to the range it was trained with.
-    lower_action_range: str = "asymmetric"
+    # "residual" from 6 Dec 2026 (README Departures 22, pilot7); "asymmetric" before.
+    lower_action_range: str = "residual"
+    residual_delta_max: float = 2.0          # largest correction to a_ref [m/s^2] ("residual")
+    # Start-up threshold of the reference driver ("residual"): a stopped CAV moves off only with at
+    # least this much room [m] (behind its leader past s0, or to its red stop position). 0 = plain IDM.
+    ref_restart_gap: float = 1.0
 
     # ------------------------------------------------------------- CBF (Sec. 5)
     # TUNE (0 < gamma_c <= 1). tests/test_cbf.py: with leaders braking at up to b_max the headway
@@ -199,6 +246,26 @@ class HACConfig:
     bike_a_max: float = 1.2
     bike_b_max: float = 3.0
     bike_b_comf: float = 1.5                 # stopping at a red line / yield point (not in the repo's model), TUNE
+    # Leader type in the world model (README Departures 18): both residuals get a "leader is a
+    # cyclist" input (a car behind a cyclist and a cyclist behind a car looked like any other pair),
+    # and the cyclist backbone uses the real leader's length in its centre distance (it assumed a
+    # leader as long as the cyclist, so behind a 5 m car it put the cyclist 1.7 m closer than it is
+    # and asked up to bike_k x 1.7 = 1.9 m/s too little speed). False = the world model of before
+    # 5 Dec 2026 (7 residual inputs; its checkpoints load only so).
+    wm_leader_type: bool = True
+    # Cyclists in bike lanes (README Departures 20): the cyclist residual applies only to cyclists in
+    # car lanes (shared with CAVs, where they can lead one; 3.7% of the cyclist steps of the 5 Dec
+    # Stage 0 data) and is trained on them only; cyclists in bike lanes follow the physics model
+    # alone. Bike-lane rows never reach a CAV's target (each row is rolled out on its own), only the
+    # predicted bike numbers of the phase prediction (windows 2..H_w) and the lookahead. False = the
+    # residual for every cyclist, trained on all of them (before 5 Dec 2026).
+    wm_bike_residual_shared_only: bool = True
+    # Pedestrian arrivals in the phase prediction (README Departures 19): the constant-speed forecast
+    # the repo's environment makes for the MPC (network_state "pedestrian_demand": who reaches each
+    # crossing in each coming delta_T = 5 s step) adds the pedestrians who will arrive during a
+    # predicted option to its waiting counts and waits, unless the option's phase serves the crossing.
+    # False = only the pedestrians already waiting (before 5 Dec 2026).
+    wm_ped_forecast: bool = True
     residual_hidden: int = 64
     residual_scale: float = 2.0              # max |residual| [m/s^2]
     wm_K: int = 10                           # K-step unrolled loss (Sec. 4.4)
@@ -270,6 +337,23 @@ class HACConfig:
     # nearing wait_grace; the lane's mean delay d_j hides one long wait among fresh arrivals.
     # False = the S_upper of before 2 Dec 2026 (the MPC warm-start recordings made then).
     upper_state_lane_wait: bool = True
+    # Pedestrian starvation charge (README Departures 17), the car lanes' charge for the crossings:
+    # per served crossing m, the longest current wait W_m of the pedestrians waiting for it (SUMO
+    # getWaitingTime) costs min(ped_wait_slope * max(0, W_m - ped_wait_grace), ped_wait_cap)
+    # waiting pedestrians' worth per second, on top of their delay, inside the pedestrian share
+    # beta. The same 200 s grace as the car lanes: a crossing is served by one phase of the
+    # covering cycle 0/3/4/7 and waits through the other three. So it charges starvation only: on
+    # the 30 test traffics the actuated program's longest pedestrian wait was 301 s (mean 103 s),
+    # phase6's up to 790 s (> 300 s in 11 of 30), with crossings left red for the last 13 minutes
+    # of an episode while no car was left. The delay term alone charges a pedestrian's 500th second
+    # like their 5th. ped_wait_slope = 0: off (every run before 5 Dec 2026).
+    ped_wait_grace: float = 200.0
+    ped_wait_slope: float = 0.3
+    ped_wait_cap: float = 30.0
+    # Each served crossing's longest current pedestrian wait in S_upper (min(W_m / 300, 3)), as
+    # upper_state_lane_wait for the car lanes: the policy sees what the charge depends on (the mean
+    # wait D_m hides one long wait among fresh arrivals). False = the S_upper of before 5 Dec 2026.
+    upper_state_ped_wait: bool = True
     preference_conditioned: bool = False     # append (alpha, beta, gamma) to S_upper and sample them per episode
     # Lower (Guo et al. 2021 units: metres)
     w_f: float = 4.5                         # ICE fuel weight (Guo et al.)
@@ -294,7 +378,9 @@ class HACConfig:
     # stopping in the right place on the approach costs no fuel, only stopping short costs.
     # 0 = Sec. 7.2 as written: moving up under red earns nothing and costs fuel, and the policy
     # left 3-11 m gaps behind the first car of a queue (README Departures).
-    w_stand: float = 0.2                     # per m of excess room per s, TUNE
+    # 0 from 6 Dec 2026: the reference driver of lower_action_range "residual" closes queues itself
+    # (README Departures 22); 0.2 before.
+    w_stand: float = 0.0                     # per m of excess room per s, TUNE
     stand_tol: float = 0.5
     stand_line_gap: float = 1.0
     stand_cap: float = 10.0
@@ -307,8 +393,17 @@ class HACConfig:
     # close it. Only below v_close, so the approach at speed stays a fuel / reference trade-off (paying
     # every metre towards a red would reward rushing to the queue). Metres paid here leave the
     # window-end red credit. 0 = off.
-    w_close: float = 1.0
+    w_close: float = 0.0                     # 0 from 6 Dec 2026 (README Departures 22); 1.0 before
     v_close: float = 2.0
+    # Stop charge (README Departures 25, 7 Dec 2026): w_halt, once, in the step a CAV comes to a halt
+    # (speed from >= v_stand to < v_stand, its own command: max(0, v + a* dt) < v_stand) with more than
+    # halt_room of room left: bumper gap past d_0 behind its leader, and, without right-of-way,
+    # distance to the line past stand_line_gap. A halt at the packed position is free; one short of
+    # it costs w_halt. 5 = the pay of 5 m driven. In phase7 the CAV correction stopped cars short of
+    # the line where the reference driver kept rolling (WE_16, 30000 MedPed: 11.4 m short, 6.5 s
+    # before green), since a halt cost nothing and braking is the cheapest action in the fuel model.
+    w_halt: float = 5.0
+    halt_room: float = 1.0
 
     # ---------------------------------------------------------- SAC (Sec. 6.3)
     gamma_lo: float = 0.975                  # per 0.5 s step
@@ -322,7 +417,11 @@ class HACConfig:
     buffer_lower: int = 1_000_000
     buffer_upper: int = 100_000
     lower_update_every: int = 1              # N_lower (env steps)
-    lower_updates_per: int = 1
+    # Lower SAC gradient steps per env step (README Departures 21). Each env step adds one transition
+    # per controlled CAV (about 20-50 in phase6, 52k-135k per episode against about 2,500 updates),
+    # so 1 update per step took a batch of 256 per ~30 new transitions; 2 doubles the lower level's
+    # learning per episode for a few seconds of compute. 1 before 5 Dec 2026.
+    lower_updates_per: int = 2
     upper_update_every: int = 4              # N_upper (upper decisions)
     upper_updates_per: int = 2
     lower_warmup_transitions: int = 5_000
@@ -370,11 +469,25 @@ class HACConfig:
             json.dump(self.to_dict(), f, indent=2)
 
 
+# Fields added after runs were saved, with the value that reproduces those runs. A config saved
+# by HACConfig.save holds every field that existed when it was written, so a field missing from
+# it is newer than the run and takes its LEGACY_DEFAULTS value instead of the current default
+# (a phase6 checkpoint then loads and plays as trained). Partial override files (fewer than half
+# of the fields) are not saved configs and get the current defaults.
+LEGACY_DEFAULTS = {"ped_demand_end": 0.0, "ped_wait_slope": 0.0, "upper_state_ped_wait": False,
+                   "wm_leader_type": False, "wm_bike_residual_shared_only": False, "wm_ped_forecast": False,
+                   "upper_freeze_after": 0, "ref_restart_gap": 0.0, "bike_demand_end": 0.0,
+                   "count_junction_cyclists": False, "upper_state_phase_demand": False, "w_halt": 0.0}
+
+
 def load_config(json_path=None, set_args=()):
     cfg = HACConfig()
     if json_path:
         with open(json_path) as f:
-            cfg.update(json.load(f))
+            loaded = json.load(f)
+        if len(loaded) > len(cfg.to_dict()) / 2:          # a saved run config
+            loaded = {**{k: v for k, v in LEGACY_DEFAULTS.items() if k not in loaded}, **loaded}
+        cfg.update(loaded)
     overrides = {}
     for item in set_args or ():
         key, _, value = item.partition("=")

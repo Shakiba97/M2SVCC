@@ -744,6 +744,208 @@ These are implementation choices; each is a config flag or a single place in the
     training (4 such episodes): no teleports, vehicle delay 49–77 s under the actuated program. With the
     mix the 27 sampled boxes got 200 of 300 episodes (4–11 per box); 450 episodes give them 300 again
     (6–15 per box, median 11).
+16. **Pedestrian demand ends at 700 s: `ped_demand_end = 700` (cars and cyclists keep 900 s).**
+    Every pedestrian flow in the route file stops then (`sumo_env.cut_ped_demand`: a `personFlow` that
+    ends later ends at 700 s, one that starts later is dropped), in training, Stage 0 and evaluation, for
+    the HAC and the actuated program alike. Pedestrians who start before 700 s are the same as without
+    the cut. Why: with pedestrians until 900 s the last of them were still crossing after the last car
+    had left. On the 30 test traffics (seeds 30000–30009, Low/Med/HighPed), phase6 left a crossing red
+    for the last 13 minutes of an episode while only pedestrians were waiting: 11 of its 30 runs had a
+    pedestrian wait over 300 s, against 1 for actuated. Under the actuated program, the last pedestrian
+    finished no later than the last car in 30/30 runs with 700 s (27/30 with 750, 21/30 with 800, 1/30
+    with 900). 700 s keeps 78% of the pedestrians. Not covered by this change: in 30001 and 30008 HighPed
+    the starved pedestrians started walking from 419–609 s on, while cars were still around (item 17
+    covers those). The MPC's `main.py` does not apply the cut; MPC results must be re-run with the same
+    pedestrian end before they are compared with HAC runs that use it. 0 = pedestrians until
+    `simulation_duration` (every run before 5 Dec 2026).
+17. **Pedestrian starvation charge and longest pedestrian waits in S_upper: `ped_wait_slope = 0.3`,
+    `ped_wait_grace = 200`, `ped_wait_cap = 30`, `upper_state_ped_wait = True`.** This is item 10's
+    charge, applied to the crossings. For each served crossing, the longest current wait W_m of the
+    pedestrians waiting for it costs min(0.3 · max(0, W_m − 200), 30) waiting pedestrians' worth per
+    second, on top of their delay, inside the pedestrian share β. The 200 s grace is the car lanes'
+    (a crossing is served by one phase of the covering cycle 0/3/4/7 and waits through the other three),
+    so normal traffic pays only its delay. Why: the delay term charges a pedestrian's 500th second like
+    their 5th, so a few pedestrians can be skipped again and again. In phase6's greedy evaluation the
+    tail states (no cars, pedestrians waiting since 900–1000 s) were also out of training's range:
+    training's random phase choices served the crossing within about a minute (longest pedestrian wait
+    in the last 150 training episodes: median 158 s, max 392 s), so the greedy policy, which gave
+    phase 4 a 1–12% probability there, was never corrected. Each crossing's longest wait,
+    min(W_m / 300, 3), is appended to S_upper as the car lanes' is. The mean wait D_m (unbounded)
+    stays. The lookahead and the phase prediction advance and charge W_m like the car lanes' waits.
+    New log columns: `upper_cost_ped_wait`, `ped_wait_max_now`. No mask rule: the user wants the policy
+    to learn to serve the crossings itself (5 Dec 2026). Off (`ped_wait_slope = 0`,
+    `upper_state_ped_wait = False`) for every run before 5 Dec 2026.
+18. **Leader type in the world model: `wm_leader_type = True`.** Both residuals get an eighth input:
+    whether the real leader is a cyclist. Before this, a car behind a cyclist and a cyclist behind a car
+    looked like any other pair; the residuals saw only gap, speeds, position and signal regime. The
+    cyclist backbone (the repo's cyclist model) now uses the real leader's length in its centre distance,
+    gap + (L + L_lead)/2. Before, it used gap + L, a leader as long as the cyclist (the repo's model was
+    written for cyclists following cyclists). So behind a 5 m car it put the cyclist 1.7 m closer than
+    it is and asked for up to `bike_k` × 1.7 ≈ 1.9 m/s too little speed (test: a cyclist 3 m behind a car,
+    −4.8 → −1.1 m/s² with the real length). Behind another cyclist nothing changes. Needs a new Stage 0;
+    checkpoints made before 5 Dec 2026 load with `wm_leader_type = False` (7 inputs).
+
+19. **Pedestrian arrivals in the phase prediction: `wm_ped_forecast = True`.** The phase prediction
+    (windows 2..H_w, `planner._plan_sequence`) and the lookahead move the waiting pedestrians on by a
+    rule (served if the option's phase gives their crossing a walk, otherwise waiting the option
+    longer). Before this, only the pedestrians already at the corner counted. Now the repo's
+    constant-speed forecast, which the environment makes for the MPC (`network_state["pedestrian_demand"]`:
+    who reaches each crossing in each coming `delta_T` = 5 s step, from remaining sidewalk length ÷
+    walking speed; `SUMOEnv.pedestrian_forecast`), adds the pedestrians expected during each predicted
+    option (`planner._ped_arrivals`, each 5 s step in proportion to its overlap with the option). They
+    join a crossing's count, with half the option's length as their wait, unless the option's phase
+    serves the crossing. The longest wait of a crossing nobody waited at becomes half the option. The
+    S_upper of the current decision is unchanged: it counts the pedestrians at the corner, as
+    before. Predicted pedestrians also set the rollout's yield points in windows 2..H_w.
+20. **Cyclist residual for shared lanes only: `wm_bike_residual_shared_only = True`.** Cyclists in bike
+    lanes follow the physics model (the repo's cyclist model) alone, and the cyclist residual is
+    trained only on cyclists in car lanes. Those are 3.7% of the cyclist steps before the line in
+    the 5 Dec Stage 0 data, the cyclists a CAV can follow. Bike-lane rows never reach a CAV's target,
+    because each lane is rolled out on its own. They feed only the predicted bike numbers of the phase
+    prediction and the lookahead, which the physics model still provides. Check of 5 Dec (held-out
+    Stage 0 episodes, position RMSE 5/10/15 s, `runs/_analysis/wm_check.py`): cyclists in car lanes
+    1.6/2.8/3.5 m with the physics model alone and 1.5/2.8/3.5 m with the residual; in bike lanes
+    3.6/9.9/16.3 and 3.3/8.2/13.3 m. The world model's validation and online scores now report
+    `bike_shared` and `bike_lane` next to `bike` (all cyclists).
+
+21. **Longer training: `episodes = 600`, `lower_updates_per = 2`.** In phase6 the CAV policy's queue
+    behaviour was still improving late in training. Its spare room while standing without
+    right-of-way fell steadily, from about 1.0 m at episode 100 to 0.22 m at episode 400 (25-episode
+    median, `runs/phase6/plots/lower_training.png`). The tested delays had levelled off by about
+    episode 200. So training gets 150 more episodes, with both levels learning throughout. The
+    option `upper_freeze_after` (0 = off, the default) can stop the upper SAC from learning from a
+    given episode on, so the CAV policy trains on a signal policy that no longer changes. It was set
+    to 450 at first; on 6 Dec the user chose to keep the signal policy learning for all 600 episodes.
+    The lower SAC also takes 2 gradient steps per environment step instead of 1. Each step adds one transition per controlled
+    CAV (52k–135k per episode in phase6 against about 2,500 updates). Exploration stays as it was
+    (`lower_target_entropy = 0.5`): in phase6 the entropy held at its target for the whole run,
+    with alpha auto-tuned between about 0.09 and 0.16, so exploration never collapsed.
+
+22. **The CAV policy as a correction on top of a reference driver: `lower_action_range = "residual"`,
+    `residual_delta_max = 2.0`, `ref_restart_gap = 1.0`, `w_close = 0`, `w_stand = 0`** (defaults from
+    6 Dec 2026, phase7; pilot of 5–6 Dec). a_raw = a_ref + δ, with δ = 2 · tanh(·) m/s² from the
+    lower SAC. The CBF filters a_raw as before. B_lower stores δ. a_ref (`hrl/lower/reference.py`) is
+    the world model's CAV reference controller applied to the measured state, as the minimum of the
+    terms that apply:
+    - IDM behind the real leader (free road without one; s0 = 2 m = d_0);
+    - GLOSA while the CAV's link is predicted to turn green later in the plan. `planner.compute_targets`
+      stores each CAV's predicted green start in `Option.green_at`;
+    - otherwise, while the red barrier is active, IDM behind the stop line, placed so that the CAV
+      comes to rest `d_s` before the line. As in the world model, this "wall" is off while GLOSA
+      handles the line (fixed 6 Dec; the pilot's B had it on together with GLOSA);
+    - start-up rule (`ref_restart_gap`): a stopped CAV does not move off for less than 1 m of room
+      behind its leader or to its red stop position. Without it IDM creeps the last centimetres and
+      follows every small move of the car ahead.
+
+    Open (to decide after phase7): GLOSA plans to reach the line at speed just as it turns green,
+    while the CBF's red barrier (d_stop − v²/2b_max − d_s ≥ 0) keeps a red-active CAV able to stop.
+    So the CBF trims the last metres of a GLOSA approach (it must stay 3.5 m from the line at
+    5 m/s, 11 m at 10 m/s). SUMO's own red-light check does the same. Options: cap GLOSA by that
+    braking curve (in the world model and the reference driver), or make the red barrier aware of
+    the green time already fixed in the current option.
+
+    S_lower gets a_ref / a_max as one more input. Why: in phase6 the extra stops were sub-metre nudges
+    (1.2 per car against 0.01 under actuated). 72% of them started while the standstill charge was
+    running, and each closed only about 0.2 m (median gap 2.84 → 2.62 m). The gap terms (item 11:
+    standstill charge, closing pay) reward how much gap is closed, never in how many moves. The
+    reference driver closes a queue to the packed gap in one smooth move from the first episode, so
+    it runs without those terms (`w_close = 0`, `w_stand = 0`). Pilot (`runs/_analysis/pilot7.sh`,
+    `runs/pilot7_A_current` against `runs/pilot7_B_residual`, 50 episodes each from the same Stage 0
+    `runs/pilot7_wm`; episode-50 models on MedPed seeds 30000–30009, `cmp/pilot7/`). Spare room while
+    standing 0.10 m (A 1.18 m), CBF corrections 6.7% (12.1%), hard braking 0.2% (1.0%), fuel 64.5 (72.6).
+    But stops per CAV were 2.72 (A 2.03; actuated 1.10), from IDM's creeping (1.6 sub-metre halts per
+    car, median 0.19 m at 0.18 m/s). With the start-up rule switched on at test time: 2.10 stops,
+    0.82 sub-metre halts per car.
+
+23. **Cyclist demand ends at 700 s, and cyclists waiting inside the junction count:
+    `bike_demand_end = 700`, `count_junction_cyclists = True`** (defaults from 7 Dec 2026, after phase7).
+    - **Cyclist demand ends at 700 s.** Every cyclist flow in the route file stops then
+      (`sumo_env.cut_bike_demand`), as item 16 does for pedestrians. Cars keep 900 s.
+    - **Junction cyclists count.** A cyclist on the first part of a two-stage left turn is inside the
+      junction, on the connection's via lane before its waiting point (`contPos`). There it waits for
+      the second stage, which another link (`linkIndex2`) releases. Such a cyclist now counts in S_upper
+      (q, n, d) and in r_upper's cyclist delay as a cyclist of the bike lane that owns that link
+      (`SignalPlan.second_stage`, `SUMOEnv.junction_cyclists`). For example, the west approach's left
+      turners wait for link 15, the south bike lane's through link, so they count in the south bike
+      lane, whose phases (0 and 2) release them. The world model's rows are unchanged.
+
+    Why: from about episode 340, phase7 had episodes that ran to the step cap, 33 of 600 against 15 of
+    450 in phase6, and many were not car gridlocks. Replays of four of them (`runs/_analysis/stuck_replay.py`,
+    greedy and sampled) showed 1–14 cyclists still waiting 15+ minutes after the last car had gone,
+    while the signal kept cycling.
+    - Some waited at bike-lane stop lines. They were in S_upper and r_upper (1/3 per standing
+      cyclist per second), but at every decision the policy gave phase 0, which would have released all
+      of them, 0.1–0.3% probability (`tail_probe.py`). With traffic, phase 0 is 27% of decisions; the
+      empty junction with a few cyclists waiting minutes was simply never learnt.
+    - The others waited inside the junction for their second stage. Before this change, nothing in
+      S_upper or r_upper counted them.
+
+    With pedestrians until the end (phase6), late pedestrians probably kept pulling the policy back to
+    phases that also release these cyclists. Under the actuated program (45 runs: validation seeds
+    40100–40104 and the 30 test traffics) the last cyclist finished before the last car in 45/45 runs
+    for any end up to 775 s (43/45 at 800, 32/45 at 900). 700 s, as for pedestrians, leaves room for a
+    slower signal: the slowest cyclist trip (a two-stage left, 252 s) still ends before the earliest
+    last car (978 s).
+
+    Smoke test with the phase7 models, which were trained without either change (`smoke23.py`). Of three
+    stuck training episodes, two now end normally (at 956 s and 1072 s instead of the 2700 s cap). The
+    third still keeps one south left-turner waiting inside the junction. The cyclist now counts in the
+    east bike lane, but a policy trained without the count cannot use it; that needs retraining. Not
+    added (the user's call): a long-wait charge for cyclists like item 17's for pedestrians. Off
+    (`bike_demand_end = 0`, `count_junction_cyclists = False`) for every run before 7 Dec 2026.
+
+24. **Per-phase demand in S_upper: `upper_state_phase_demand = True`** (7 Dec 2026, phase8). For each
+    phase, five sums are appended (`hrl/upper/state.py` `phase_demand`, `phase_green_links`):
+    - over the signal links the phase gives green, the cars halting before the line, the cars
+      moving before the line, and the cyclists halting (with item 23's junction cyclists);
+    - the pedestrians waiting at its crossings;
+    - the longest current wait of its car lanes and crossings.
+
+    Scaling: /20, /20, /10, /10, and min(W/300, 3). Links that are green in every phase (the
+    cyclists' right turns) are left out. The lane-by-lane entries stay, so this adds 40 inputs for
+    Concurrent. The planner's phase prediction and lookahead compute the same sums from the
+    rolled-out state.
+
+    Why: in phase7's test the signal held a phase for a trickle while long queues waited (green for
+    ≤ 2 road users while ≥ 10 waited at red: 107 s per episode, against 55 s for phase6), and some
+    movements waited far longer than under actuated (car lefts up to 273 s, against 132 s).
+    `runs/_analysis/phaseserve2.py` and `phasetrace.py` measure this. Replaying traffic 30000 MedPed
+    at 95–150 s (`qprobe.py`): the critic rated "hold east-west" only 0.3–1.9 above "switch to
+    north-south", with 10 cars and 23 pedestrians waiting for north-south, while its TD error is
+    about 4 (RMS). With lane-by-lane inputs, it must learn by itself which lanes and crossings each
+    phase serves. The per-phase sums ("pressure"-style inputs) give it that directly. Off for every
+    run before 7 Dec 2026.
+
+25. **Stop charge for the CAV policy: `w_halt = 5`, `halt_room = 1.0`** (7 Dec 2026, phase8). A CAV
+    pays w_halt once, in the step it comes to a halt, when three things hold:
+    - the halt is on its own command (max(0, v + a* dt) < 0.1 m/s; a halt SUMO forced on a faster
+      command is not charged);
+    - it is not at the packed position: more than 1 m of room is left behind its leader (past d_0);
+    - and, without right-of-way, more than 1 m is left to its red stop position (past
+      `stand_line_gap`).
+
+    A halt at the packed position is free. 5 is the pay of 5 m driven. Logged as `r_lower_halt_sum`
+    and `halts_short`.
+
+    Why: in phase7 the correction stopped cars where the reference driver would have kept rolling.
+    For example, WE_16 on 30000 MedPed: at 247–249 s GLOSA asked for −0.3 m/s² to reach the line at
+    green 8.5 s later. The correction added up to −1.9, and the car stopped 11.4 m short. A halt cost
+    nothing. In the fuel model, braking is the cheapest action (at 1.3 m/s, braking costs 0.35 per
+    step, standing 0.62, rolling 0.77). The metres driven at red are paid only at the window end, and
+    stopping 2.8 m short of the target cost 0.05 · 2.8² ≈ 0.4. On the 30 test traffics, phase7 had
+    1.45 stops per CAV, and 1.04 with the correction off. The user chose this option over a
+    correction-size penalty, per-step red-metre pay, a time term, a lower fuel weight or a smaller
+    correction range (7 Dec 2026). Off (`w_halt = 0`) for every run before 7 Dec 2026.
+
+Episodes log the phase prediction's accuracy (`phase_pred2_acc`, `phase_pred3_acc`: the phase
+predicted for the next window and the one after it, against the phase then chosen, with
+`phase_hold*_acc` for simply holding the current phase), and `ped_pred_mae` / `ped_pred_bias` (the
+pedestrians predicted to wait at each served crossing at the next decision, against those then waiting).
+
+Items 16–25 are new fields or new defaults. A saved run config without them (every run before 5 Dec 2026; for items 23–25, before 7 Dec) loads with
+the values that reproduce it (`hac_config.LEGACY_DEFAULTS`: all off), so old checkpoints
+evaluate as trained. A phase6 test episode replayed with the new code matched its stored results
+exactly. Partial override files (`--config`, fewer than half the fields) get the current defaults.
 
 ## Known limitations
 

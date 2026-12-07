@@ -39,6 +39,46 @@ def strip_ssm(route_xml):
     return _SSM_PARAM.sub("", route_xml)
 
 
+_PERSON_FLOW = re.compile(r"<personFlow\b[^>]*?(?:/>|>.*?</personFlow>)", re.S)
+
+
+def cut_ped_demand(route_xml, t_end):
+    """A route file's text with every pedestrian flow ending at t_end (cfg.ped_demand_end, README
+    Departures 16): a personFlow that starts at or after t_end is dropped, one that ends later
+    ends at t_end. Both generators (the repo's and hrl/env/demand.py) write pedestrians as
+    personFlows; cars and cyclists are untouched."""
+    def cut(m):
+        tag = m.group(0)
+        begin = float(re.search(r'\bbegin="([^"]+)"', tag).group(1))
+        end = re.search(r'\bend="([^"]+)"', tag)
+        if begin >= t_end:
+            return ""
+        if end is not None and float(end.group(1)) > t_end:
+            tag = tag[:end.start(1)] + f"{t_end:g}" + tag[end.end(1):]
+        return tag
+    return _PERSON_FLOW.sub(cut, route_xml)
+
+
+_BIKE_FLOW = re.compile(r'<flow\b[^>]*?\btype\s*=\s*"bike"[^>]*?(?:/>|>.*?</flow>)', re.S)
+
+
+def cut_bike_demand(route_xml, t_end):
+    """A route file's text with every cyclist flow (type "bike") ending at t_end (cfg.bike_demand_end,
+    README Departures 23), as cut_ped_demand: a flow that starts at or after t_end is dropped, one
+    that ends later ends at t_end. The repo generator writes one flow per movement (0-900 s, written
+    'end= "900"'), hrl/env/demand.py one per movement and 150 s slot; car flows and vehicles are untouched."""
+    def cut(m):
+        tag = m.group(0)
+        begin = float(re.search(r'\bbegin\s*=\s*"([^"]+)"', tag).group(1))
+        end = re.search(r'\bend\s*=\s*"([^"]+)"', tag)
+        if begin >= t_end:
+            return ""
+        if end is not None and float(end.group(1)) > t_end:
+            tag = tag[:end.start(1)] + f"{t_end:g}" + tag[end.end(1):]
+        return tag
+    return _BIKE_FLOW.sub(cut, route_xml)
+
+
 class HRLIntersection(SingleIntersection):
     _version_reported = False
 
@@ -87,6 +127,16 @@ class HRLIntersection(SingleIntersection):
                 routes = f.read()
             with open(self.route_file, "w") as f:
                 f.write(strip_ssm(routes))
+        if 0 < cfg.ped_demand_end < self.paras["simulation_duration"]:     # README Departures 16
+            with open(self.route_file) as f:
+                routes = f.read()
+            with open(self.route_file, "w") as f:
+                f.write(cut_ped_demand(routes, cfg.ped_demand_end))
+        if 0 < cfg.bike_demand_end < self.paras["simulation_duration"]:    # README Departures 23
+            with open(self.route_file) as f:
+                routes = f.read()
+            with open(self.route_file, "w") as f:
+                f.write(cut_bike_demand(routes, cfg.bike_demand_end))
         if time_to_teleport is None:
             time_to_teleport = cfg.time_to_teleport
         if cfg.sumo_gui and traci.isLibsumo():
@@ -337,38 +387,98 @@ class HRLIntersection(SingleIntersection):
             v[j] = min(traci.lane.getLastStepMeanSpeed(lane), self.cfg.v_max)
         return q, n, d, v
 
+    def _junction_cyclist_rows(self):
+        """Cyclists on the first part of a two-stage left turn: on its via lane inside the junction,
+        before the waiting point (README Departures 23). Rows (via lane, speed, delay, delay gained
+        in the last step); none without cfg.count_junction_cyclists."""
+        rows = []
+        if not self.cfg.count_junction_cyclists:
+            return rows
+        t_now = traci.simulation.getTime()
+        for via, (cont_pos, _) in self.plan.second_stage.items():
+            for vid in traci.lane.getLastStepVehicleIDs(via):
+                if traci.vehicle.getLanePosition(vid) > cont_pos + 0.1:
+                    continue                 # past the waiting point: riding its second stage
+                d_now = (traci.vehicle.getTimeLoss(vid) if self.cfg.upper_delay == "time_loss"
+                         else traci.vehicle.getWaitingTime(vid))
+                rows.append((via, traci.vehicle.getSpeed(vid), d_now, self._delay_gained(vid, d_now, t_now)))
+        return rows
+
+    def junction_cyclists(self):
+        """Per bike lane b, (speed, delay, delay gained in the last step) of the junction cyclists
+        (_junction_cyclist_rows) whose second stage lane b's green releases (plan.second_stage)."""
+        out = [[] for _ in self.plan.bike_lane_ids]
+        b_of = {lane: b for b, lane in enumerate(self.plan.bike_lane_ids)}
+        for via, v, d_now, gained in self._junction_cyclist_rows():
+            b = b_of.get(self.plan.second_stage[via][1])
+            if b is not None:
+                out[b].append((v, d_now, gained))
+        return out
+
+    def junction_cyclist_links(self):
+        """(second-stage link, speed) of each junction cyclist (README Departures 23-24)."""
+        return [(self.plan.second_stage_link[via], v) for via, v, _, _ in self._junction_cyclist_rows()
+                if via in self.plan.second_stage_link]
+
     def bike_stats(self, obs):
-        """Per bike lane: q_n halting cyclists, n_n cyclists before the line, d_n their mean delay."""
+        """Per bike lane: q_n halting cyclists, n_n cyclists before the line, d_n their mean delay.
+        With cfg.count_junction_cyclists, a lane also counts the cyclists waiting inside the junction
+        for the second stage of a left turn that its green releases (junction_cyclists)."""
         J, nb = len(self.plan.lane_ids), len(self.plan.bike_lane_ids)
         q, n, d = np.zeros(nb), np.zeros(nb), np.zeros(nb)
-        for b in range(nb):
+        for b, extra in enumerate(self.junction_cyclists()):
             q[b], n[b], d[b] = self._road_lane_stats(obs, J + b)
+            if extra:
+                total = n[b] * d[b] + sum(e[1] for e in extra)
+                q[b] += sum(e[0] < 0.1 for e in extra)
+                n[b] += len(extra)
+                d[b] = total / n[b]
         return q, n, d
 
     def new_delay_rates(self, obs):
         """Per car lane and per bike lane: the delay its road users before the line gained in the
         last step, per second (sum of obs["delay_new"] / dt). With time loss a stopped road user
-        adds 1 and one at half its ideal speed 0.5; with waiting time, the halting count."""
+        adds 1 and one at half its ideal speed 0.5; with waiting time, the halting count. With
+        cfg.count_junction_cyclists a bike lane also gains the delay of the cyclists waiting inside
+        the junction for the second stage its green releases (junction_cyclists)."""
         J = len(self.plan.lane_ids)
         r = np.zeros(len(self.plan.road_lane_ids))
         if len(obs["ids"]):
             before = obs["x"] < 0
             np.add.at(r, obs["lane"][before], obs["delay_new"][before] / self.cfg.dt)
+        for b, extra in enumerate(self.junction_cyclists()):      # cfg.count_junction_cyclists
+            r[J + b] += sum(e[2] for e in extra) / self.cfg.dt
         return r[:J], r[J:]
 
+    def pedestrian_forecast(self, network_state):
+        """The repo's constant-speed pedestrian forecast (network_state "pedestrian_demand", made for
+        the MPC; README Departures 19): per crossing, how many pedestrians still walking on the
+        sidewalk reach it in each coming delta_T step (the table's steps 2..num_predict_steps+1; its
+        step 1, those already at the corner, are pedestrian_stats' counts). The table numbers the
+        crossings 1.. in network_graph order. None if the environment made no table."""
+        table = network_state[self.tls].get("pedestrian_demand")
+        if not table:
+            return None
+        n = int(self.paras["num_predict_steps"])
+        arrivals = {c: np.array([len(table.get(i + 1, {}).get(s, ())) for s in range(2, n + 2)], float)
+                    for i, c in enumerate(self.network_graph[self.tls]["crossing"])}
+        return {"slot": float(self.paras["delta_T"]), "arrivals": arrivals}
+
     def pedestrian_stats(self, network_state):
-        """Per crossing: N_m pedestrians waiting for it, D_m their mean waiting time, and the
-        waiting they gained in the last step, per second (each standing pedestrian adds 1)."""
+        """Per crossing: N_m pedestrians waiting for it, D_m their mean waiting time, the waiting
+        they gained in the last step, per second (each standing pedestrian adds 1), and W_m the
+        longest of their waits (the pedestrian starvation charge and S_upper; 0 if nobody waits)."""
         demand = network_state[self.tls]["pedestrian_demand_current"]
         dt = self.cfg.dt
-        counts, delays, gained = {}, {}, {}
+        counts, delays, gained, longest = {}, {}, {}, {}
         for c in self.plan.crossing_ids:
             peds = list(demand.get(c, ()))
             waits = [traci.person.getWaitingTime(p) for p in peds]
             counts[c] = len(peds)
             delays[c] = float(np.mean(waits)) if peds else 0.0
             gained[c] = float(sum(min(w, dt) for w in waits)) / dt
-        return counts, delays, gained
+            longest[c] = float(max(waits)) if peds else 0.0
+        return counts, delays, gained, longest
 
     # ------------------------------------------------------------------ control
     def command_accelerations(self, vids, a_star, v_now):

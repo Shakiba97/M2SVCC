@@ -15,11 +15,13 @@ from .state import upper_obs
 
 
 class UpperDecisionMixin:
-    def _upper_state(self, tracker, q, n, d, v, ped_counts, ped_delays, bike_q, bike_n, bike_d, lane_wait=None):
+    def _upper_state(self, tracker, q, n, d, v, ped_counts, ped_delays, bike_q, bike_n, bike_d, lane_wait=None,
+                     ped_wait=None, phase_dem=None):
         return upper_obs(self.cfg, self.plan, phase_k=tracker.k, g_elapsed=tracker.g_elapsed, q=q, n=n, d=d, v=v,
                          ped_counts=ped_counts, ped_delays=ped_delays,
                          t_ped_elapsed=tracker.ped_elapsed if tracker.ped_active else 0.0,
-                         bike_q=bike_q, bike_n=bike_n, bike_d=bike_d, weights=self.weights, lane_wait=lane_wait)
+                         bike_q=bike_q, bike_n=bike_n, bike_d=bike_d, weights=self.weights, lane_wait=lane_wait,
+                         ped_wait=ped_wait, phase_dem=phase_dem)
 
     def _select_phase(self, s_up, mask, obs, ped_counts, ped_delays):
         """Phase k of the next option. Sets self._choice = (teacher_k, source) for the transition."""
@@ -51,14 +53,15 @@ class UpperDecisionMixin:
         d = opt.duration(self.cfg.dt)
         if self.cfg.upper_reward_mode == "end_of_window":
             veh, ped, bike = self._last_cost[0] * d, self._last_cost[1] * d, self._last_cost[2] * d
-            wait = self._last_wait * d
+            wait, ped_wait = self._last_wait * d, self._last_ped_wait * d
         else:
             veh, ped, bike = opt.veh_int, opt.ped_int, opt.bike_int
-            wait = opt.wait_int
+            wait, ped_wait = opt.wait_int, opt.ped_wait_int
         a, b, g = self.weights
         switch = self.cfg.switch_cost * (opt.n_clear > 0)                 # f_transit-like, per phase change
-        # the waiting-time charge sits in the vehicle share, as f_delay sits inside Wv [...] in the MPC
-        r = (-self.cfg.upper_reward_scale * (a * (veh + wait) + b * ped + g * bike + switch)
+        # the waiting-time charge sits in the vehicle share, as f_delay sits inside Wv [...] in the MPC;
+        # the pedestrians' (README Departures 17) in the pedestrian share
+        r = (-self.cfg.upper_reward_scale * (a * (veh + wait) + b * (ped + ped_wait) + g * bike + switch)
              - self.cfg.lambda_cbf * opt.corr2)
         # One non-finite row in B_upper turns the SAC's weights into NaN at its next update, for
         # good (a 1 Dec pilot crashed so at episode 10 on a NaN r_upper with finite states). Such
@@ -67,7 +70,7 @@ class UpperDecisionMixin:
             self.stats["upper_nonfinite_rows"] += 1
             if self.stats["upper_nonfinite_rows"] == 1:
                 print(f"WARNING: non-finite upper transition dropped (episode {self.episode}): r {r}, veh {veh}, "
-                      f"ped {ped}, bike {bike}, wait {wait}, corr2 {opt.corr2}, duration {d}, s finite "
+                      f"ped {ped}, bike {bike}, wait {wait}, ped_wait {ped_wait}, corr2 {opt.corr2}, duration {d}, s finite "
                       f"{bool(np.isfinite(opt.s_upper).all())}, s2 finite {bool(np.isfinite(s_next).all())}",
                       file=sys.stderr)
             return
@@ -79,6 +82,7 @@ class UpperDecisionMixin:
         self.stats["upper_cost_ped"] += ped
         self.stats["upper_cost_bike"] += bike
         self.stats["upper_cost_wait"] += wait
+        self.stats["upper_cost_ped_wait"] += ped_wait
         self.stats["upper_switch_penalty"] += self.cfg.upper_reward_scale * switch
         self.stats["upper_cbf_penalty"] += self.cfg.lambda_cbf * opt.corr2
         if self.demo_rows is not None:
@@ -87,7 +91,9 @@ class UpperDecisionMixin:
                                    "mask": np.asarray(opt.mask, np.float32),
                                    "mask2": np.asarray(mask_next, np.float32),
                                    "teacher_k": int(opt.teacher_k), "source": opt.source})
-        if self.training:
+        # cfg.upper_freeze_after (README Departures 21): late in training only the lower level learns
+        frozen_upper = 0 < self.cfg.upper_freeze_after <= self.episode
+        if self.training and not frozen_upper:
             self.upper.buffer.add_batch(s=[opt.s_upper], a=[opt.k], r=[r], s2=[s_next], done=[float(done)],
                                         duration=[d], mask=[opt.mask], mask2=[mask_next])
             self.decisions += 1

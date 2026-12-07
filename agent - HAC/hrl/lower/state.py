@@ -14,14 +14,16 @@ import numpy as np
 from ..common.encoding import one_hot
 
 
-def lower_dim(n_phases):
-    return 11 + n_phases
+def lower_dim(n_phases, residual=False):
+    """residual (lower_action_range "residual", README Departures 22): one more input, the
+    reference driver's acceleration a_ref / a_max, which the policy's correction is added to."""
+    return 11 + n_phases + int(residual)
 
 
 def lower_obs(cfg, *, n_phases, tau_norm, d_stop, v, gap, has_lead, v_lead, a_lead, phase_k, tau_win, g_lane,
-              u_goal, ds_ref, is_ev, g_next):
+              u_goal, ds_ref, is_ev, g_next, a_ref=None):
     n, P = len(v), n_phases
-    out = np.zeros((n, lower_dim(P)), np.float32)
+    out = np.zeros((n, lower_dim(P, a_ref is not None)), np.float32)
     if n == 0:
         return out
     gap_c = np.where(has_lead, np.minimum(gap, cfg.control_range), cfg.control_range)
@@ -37,4 +39,6 @@ def lower_obs(cfg, *, n_phases, tau_norm, d_stop, v, gap, has_lead, v_lead, a_le
     out[:, 8 + P] = np.clip(ds_ref, -100, 100) / 50.0
     out[:, 9 + P] = np.where(is_ev, 0.0, 1.0)            # delta_ego: 0 = EV, 1 = ICE
     out[:, 10 + P] = g_next
+    if a_ref is not None:
+        out[:, 11 + P] = np.clip(a_ref, cfg.a_min, cfg.a_max) / cfg.a_max
     return out

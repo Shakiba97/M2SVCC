@@ -64,14 +64,19 @@ class ModelBuffer:
             order = [crossed[np.argmin(frame["x"][crossed])]] + order
         return [frame["ids"][i] for i in order]
 
-    def sample_index(self, K, require_type=(TYPE_HDV, TYPE_BIKE)):
+    def sample_index(self, K, require_type=(TYPE_HDV, TYPE_BIKE), car_lanes_only=False):
         """(episode, start frame, lane) of every K-step window with an HDV or cyclist before the line,
-        over all road lanes (car and bike lanes)."""
+        over all road lanes (car and bike lanes), or only the car lanes (residual training with
+        cfg.wm_bike_residual_shared_only)."""
         idx = []
+        car_lanes = getattr(self.plan, "lane_ids", None)
+        n_car = len(car_lanes) if (car_lanes_only and car_lanes is not None) else None
         for e, frames in enumerate(self.episodes):
             for t in range(0, len(frames) - K, 2):
                 fr = frames[t]
                 for lane in np.unique(fr["lane"]):
+                    if n_car is not None and lane >= n_car:
+                        continue
                     m = (fr["lane"] == lane) & (fr["x"] < 0) & np.isin(fr["type"], require_type)
                     if m.any():
                         idx.append((e, t, int(lane)))
@@ -120,5 +125,9 @@ class ModelBuffer:
                 states = [frames[t + k]["state"] for k in range(K)]
                 ya[:, b, :len(ids)], yx[b, :len(ids)] = yield_points(self.plan, links, states, f0["peds"])
         tt = torch.from_numpy
-        st = LaneState(tt(x0), tt(v0), tt(L), tt(vt), tt(valid), tt(delay))
+        bike_lane = None
+        car_lanes = getattr(self.plan, "lane_ids", None)
+        if car_lanes is not None:     # rows on bike lanes (lane indexes plan.road_lane_ids: car lanes first)
+            bike_lane = tt(np.array([[lane >= len(car_lanes)] for _, _, lane in items]))
+        st = LaneState(tt(x0), tt(v0), tt(L), tt(vt), tt(valid), tt(delay), bike_lane=bike_lane)
         return st, tt(codes), tt(tx), tt(tv), tt(tm), tt(ya), tt(yx)

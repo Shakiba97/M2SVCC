@@ -69,6 +69,7 @@ class SignalPlan:
         self.lane_links = {lane: [] for lane in self.road_lane_ids}
         self.link_lane, self.link_to_edge, self.link_via_length = {}, {}, {}
         self.crossing_link = {}
+        two_stage = []
         for con in root.findall("connection"):
             if con.get("tl") != self.tls_id:
                 continue
@@ -83,6 +84,14 @@ class SignalPlan:
                 self.link_lane[link] = lane
                 self.link_to_edge[link] = to
                 self.link_via_length[link] = internal_len.get(con.get("via"), 0.0)
+                if con.get("linkIndex2") is not None and con.get("contPos") is not None and con.get("via"):
+                    two_stage.append((con.get("via"), float(con.get("contPos")), int(con.get("linkIndex2"))))
+        # Two-stage (indirect) left turns of cyclists: the first link takes them to a waiting point
+        # inside the junction (contPos on the via lane), linkIndex2 releases them from there.
+        # second_stage[via lane] = (contPos, road lane owning linkIndex2): the lane whose green
+        # serves their second stage (README Departures 23, cfg.count_junction_cyclists).
+        self.second_stage = {via: (cont, self.link_lane[l2]) for via, cont, l2 in two_stage if l2 in self.link_lane}
+        self.second_stage_link = {via: l2 for via, cont, l2 in two_stage if l2 in self.link_lane}
         # Crossing a turning road user meets on its exit leg (for the rollout's virtual stop).
         self.link_conflict_crossing = {}
         for link, to_edge in self.link_to_edge.items():

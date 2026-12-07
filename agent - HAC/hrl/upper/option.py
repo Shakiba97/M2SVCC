@@ -24,12 +24,16 @@ class Option:
     ped_int: float = 0.0
     bike_int: float = 0.0
     wait_int: float = 0.0    # starvation charge (cfg.wait_slope) integrated over the option
+    ped_wait_int: float = 0.0  # pedestrian starvation charge (cfg.ped_wait_slope) integrated over the option
     corr2: float = 0.0
     targets: dict = field(default_factory=dict)
     # Window-end credit for meters driven without right-of-way (lower/reward.py
     # red_distance_credit): the reference's meters (cap) and the CAV's own, per CAV.
     red_caps: dict = field(default_factory=dict)
     red_dist: dict = field(default_factory=dict)
+    # Per CAV, when its link is predicted to turn green, s from the option's start (planner.compute_targets);
+    # the reference driver's GLOSA term (lower_action_range "residual", README Departures 22).
+    green_at: dict = field(default_factory=dict)
     # How the phase was chosen ("policy", "random", "forced", or a teacher's "mpc" / "noise" /
     # "fallback") and the teacher's own choice (-1 if none); recorded with the upper transition.
     source: str = "policy"

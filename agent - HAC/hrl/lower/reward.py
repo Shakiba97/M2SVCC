@@ -68,10 +68,27 @@ def lower_step_reward(cfg, *, is_ev, v, a, dist, gated, a_raw, a_star, gap_next,
     closing = np.zeros(np.shape(v))
     if cfg.w_close > 0 and room is not None:
         closing = cfg.w_close * closing_metres(cfg, gated=gated, v=v, dist=dist, room=room)
-    total = -energy + distance - intervention - headway - standstill + closing
+    halt = np.zeros(np.shape(v))
+    if getattr(cfg, "w_halt", 0.0) > 0 and d_stop_next is not None:
+        halt = cfg.w_halt * halt_short(cfg, v=v, a_star=a_star, v_next=v_next, gated=gated, gap_next=gap_next,
+                                       has_lead_next=has_lead_next, d_stop_next=d_stop_next)
+    total = -energy + distance - intervention - headway - standstill + closing - halt
     parts = {"energy": energy, "distance": distance, "intervention": intervention, "headway": headway,
-             "standstill": standstill, "closing": closing}
+             "standstill": standstill, "closing": closing, "halt": halt}
     return total, parts
+
+
+def halt_short(cfg, *, v, a_star, v_next, gated, gap_next, has_lead_next, d_stop_next):
+    """1 where a CAV came to a halt in this step on its own command with more than cfg.halt_room of
+    room left (README Departures 25, cfg.w_halt), else 0. Halt: v >= v_stand at the start, v_next <
+    v_stand at the end, and the commanded speed max(0, v + a* dt) < v_stand (a halt SUMO forced on a
+    faster command is not the CAV's). Room: bumper gap past d_0 behind the leader; without right-of-way
+    also the distance to the line past stand_line_gap (the nearer of the two)."""
+    v, v_next = np.asarray(v, float), np.asarray(v_next, float)
+    halted = (v >= cfg.v_stand) & (v_next < cfg.v_stand) & (np.maximum(0.0, v + np.asarray(a_star, float) * cfg.dt) < cfg.v_stand)
+    gap_room = np.where(has_lead_next, np.asarray(gap_next, float) - cfg.d_0, np.inf)
+    line_room = np.where(np.asarray(gated, bool), np.inf, np.asarray(d_stop_next, float) - cfg.stand_line_gap)
+    return (halted & (np.minimum(gap_room, line_room) > cfg.halt_room)).astype(float)
 
 
 def red_distance_credit(red_dist, red_cap):

@@ -41,8 +41,10 @@ class LowerSAC:
             self.a_center, self.a_neg, self.a_pos = (cfg.a_max + cfg.a_min) / 2, half, half
         elif name == "symmetric":
             self.a_center, self.a_neg, self.a_pos = 0.0, cfg.a_max, cfg.a_max
+        elif name == "residual":       # README Departures 22: the output is a correction to the reference driver
+            self.a_center, self.a_neg, self.a_pos = 0.0, cfg.residual_delta_max, cfg.residual_delta_max
         else:
-            raise ValueError(f"lower_action_range must be asymmetric, symmetric or full, not {name!r}")
+            raise ValueError(f"lower_action_range must be asymmetric, symmetric, full or residual, not {name!r}")
         self.action_range = name
         cfg.lower_action_range = name   # keep the saved config in step with the actor actually used
 

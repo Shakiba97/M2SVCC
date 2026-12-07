@@ -188,15 +188,103 @@ def test_wait_charge_in_r_upper():
     # integral sits in the vehicle share.
     cfg = HACConfig()
     stats = {k: 0.0 for k in ("upper_nonfinite_rows", "r_upper_sum", "upper_decisions", "upper_cost_veh",
-                              "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "upper_switch_penalty",
-                              "upper_cbf_penalty")}
+                              "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "upper_cost_ped_wait",
+                              "upper_switch_penalty", "upper_cbf_penalty")}
     opt = Option(k=0, schedule=[0] * 10, n_clear=0, s_upper=np.zeros(3), mask=np.ones(8),
-                 veh_int=10.0, ped_int=4.0, bike_int=2.0, wait_int=6.0)
+                 veh_int=10.0, ped_int=4.0, bike_int=2.0, wait_int=6.0, ped_wait_int=3.0)
     me = SimpleNamespace(cfg=cfg, option=opt, weights=(cfg.alpha, cfg.beta, cfg.gamma_bike), stats=stats,
-                         training=False, demo_rows=None, episode=0, _last_cost=(0, 0, 0), _last_wait=0.0)
+                         training=False, demo_rows=None, episode=0, _last_cost=(0, 0, 0), _last_wait=0.0,
+                         _last_ped_wait=0.0)
     UpperDecisionMixin._finish_option(me, np.zeros(3), np.ones(8), False)
-    expect = -cfg.upper_reward_scale * (cfg.alpha * 16.0 + cfg.beta * 4.0 + cfg.gamma_bike * 2.0)
+    # the pedestrian starvation charge (README Departures 17) sits in the pedestrian share
+    expect = -cfg.upper_reward_scale * (cfg.alpha * 16.0 + cfg.beta * 7.0 + cfg.gamma_bike * 2.0)
     assert abs(stats["r_upper_sum"] - expect) < 1e-12 and stats["upper_cost_wait"] == 6.0
+    assert stats["upper_cost_ped_wait"] == 3.0
+
+
+def test_reference_driver():
+    # README Departures 22: the reference driver accelerates on a free road, stands still at the
+    # packed gap (s0 = d_0 = 2 m) behind a stopped leader, comes to rest d_s before a red line, slows
+    # for a green predicted later (GLOSA), and the policy's correction is limited to +-residual_delta_max.
+    from hrl.lower.reference import reference_accel
+    from hrl.lower.sac import LowerSAC
+    from hrl.lower.state import lower_dim
+    cfg = HACConfig()
+    f = lambda **kw: float(reference_accel(cfg, **{k: np.array([v]) for k, v in kw.items()})[0])  # noqa: E731
+    base = dict(v=0.0, d_stop=100.0, has_lead=False, gap=200.0, v_lead=0.0, red_active=False, t_to_green=np.nan)
+    assert abs(f(**base) - cfg.a_max) < 1e-9
+    assert abs(f(**{**base, "has_lead": True, "gap": cfg.idm_s0})) < 1e-9               # packed: stays
+    assert f(**{**base, "has_lead": True, "gap": cfg.idm_s0 + 1.0}) > 0.5                 # room: closes it
+    assert abs(f(**{**base, "red_active": True, "d_stop": cfg.d_s})) < 1e-9             # at rest d_s before red
+    assert f(**{**base, "v": 10.0, "red_active": True, "d_stop": 30.0}) < -1.0           # brakes for the red
+    assert f(**{**base, "v": 10.0, "t_to_green": 20.0}) < 0 < f(**{**base, "v": 10.0})   # GLOSA slows down
+    # with a green predicted, GLOSA (not the stop-line wall) handles the line, as in the world model
+    near = {**base, "v": 5.0, "red_active": True, "d_stop": 6.0}
+    assert f(**{**near, "t_to_green": 1.5}) > -2.0 and f(**near) < -4.0
+    assert lower_dim(8, residual=True) == lower_dim(8) + 1
+    sac = LowerSAC(lower_dim(8, True), HACConfig(lower_action_range="residual"))
+    assert sac.action_range == "residual" and abs(sac._to_accel(np.array([1.0]))[0] - cfg.residual_delta_max) < 1e-9
+
+
+def test_upper_freeze_after():
+    # README Departures 21: from upper_freeze_after on, a training episode adds no upper transitions
+    # (so makes no upper updates); before it, and with 0, it does.
+    cfg = HACConfig(upper_freeze_after=450)
+    added = []
+    upper = SimpleNamespace(buffer=SimpleNamespace(add_batch=lambda **kw: added.append(kw), size=0))
+    for ep, expect in ((449, 1), (450, 1), (599, 1)):
+        stats = {k: 0.0 for k in ("upper_nonfinite_rows", "r_upper_sum", "upper_decisions", "upper_cost_veh",
+                                  "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "upper_cost_ped_wait",
+                                  "upper_switch_penalty", "upper_cbf_penalty")}
+        opt = Option(k=0, schedule=[0] * 10, n_clear=0, s_upper=np.zeros(3), mask=np.ones(8))
+        me = SimpleNamespace(cfg=cfg, option=opt, weights=(cfg.alpha, cfg.beta, cfg.gamma_bike), stats=stats,
+                             training=True, demo_rows=None, episode=ep, _last_cost=(0, 0, 0), _last_wait=0.0,
+                             _last_ped_wait=0.0, upper=upper, decisions=0)
+        n0 = len(added)
+        UpperDecisionMixin._finish_option(me, np.zeros(3), np.ones(8), False)
+        assert len(added) - n0 == (1 if ep < 450 else 0), ep
+    assert HACConfig().upper_freeze_after == 0 and HACConfig().episodes == 600     # default: both levels learn
+
+
+def test_ped_wait_charge():
+    # README Departures 17: per served crossing min(slope * max(0, W_m - grace), cap); nothing
+    # within the grace, the cap past it; crossings not served are not charged; slope 0 = off.
+    from hrl.upper.reward import ped_wait_cost_rate
+    cfg = HACConfig()
+    served = ["c1", "c2", "c3"]
+    assert ped_wait_cost_rate(cfg, {"c1": 199.0, "c2": 0.0}, served) == (0.0, 199.0)
+    rate, w = ped_wait_cost_rate(cfg, {"c1": 250.0, "c2": 5000.0, "c9": 5000.0}, served)
+    assert abs(rate - (cfg.ped_wait_slope * 50.0 + cfg.ped_wait_cap)) < 1e-9 and w == 5000.0
+    assert ped_wait_cost_rate(HACConfig(ped_wait_slope=0.0), {"c1": 5000.0}, served)[0] == 0.0
+    # planner: a crossing green in the option's phase is served (0); others wait the option longer
+    me = SimpleNamespace(cfg=cfg, plan=SimpleNamespace(crossing_green=lambda k, c: c == "c1"))
+    adv = WorldModelPlanner._advance_ped_wait(me, {"c1": 300.0, "c2": 300.0, "c3": 0.0}, 4, [0] * 10)
+    assert adv == {"c1": 0.0, "c2": 305.0, "c3": 0.0}
+
+
+def test_legacy_config():
+    # A saved run config without the fields added on 5 Dec 2026 loads as it was trained (all off);
+    # a partial override file gets the current defaults (README Departures 16-18).
+    import json
+    import tempfile
+    from hac_config import LEGACY_DEFAULTS, load_config
+    full = HACConfig().to_dict()
+    for k in LEGACY_DEFAULTS:
+        full.pop(k)
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "config.json")
+        with open(p, "w") as f:
+            json.dump(full, f)
+        old = load_config(p)
+        assert (old.ped_demand_end, old.ped_wait_slope, old.upper_state_ped_wait, old.wm_leader_type) == (0.0, 0.0, False, False)
+        assert (old.bike_demand_end, old.count_junction_cyclists) == (0.0, False)
+        with open(p, "w") as f:
+            json.dump({"episodes": 20}, f)
+        part = load_config(p)
+        assert part.episodes == 20 and part.wm_leader_type and part.ped_wait_slope == 0.3
+    new = HACConfig()
+    assert new.ped_demand_end == 700.0 and new.upper_state_ped_wait
+    assert new.bike_demand_end == 700.0 and new.count_junction_cyclists
 
 
 def test_standstill_excess():
@@ -282,6 +370,61 @@ def test_closing_pay():
     assert p0["closing"][0] == 0.0 and abs(p1["closing"][0] - cfg.w_close * 0.3) < 1e-12
     assert abs((r1 - r0)[0] - p1["closing"][0]) < 1e-12
     assert lower_step_reward(HACConfig(w_close=0.0), **kw, room=one(4.7))[1]["closing"][0] == 0.0
+
+
+def test_halt_charge():
+    # README Departures 25: w_halt once when a CAV halts on its own command with > halt_room of room;
+    # free at the packed position, while moving, while already standing, or when SUMO forced the halt.
+    from hrl.lower.reward import halt_short
+    cfg = HACConfig()
+    kw = dict(gated=np.array([False] * 6), has_lead_next=np.array([False, True, False, False, False, False]),
+              gap_next=np.array([np.nan, 2.5, np.nan, np.nan, np.nan, np.nan]),
+              d_stop_next=np.array([11.4, 30.0, 1.5, 11.4, 11.4, 11.4]))
+    v = np.array([0.3, 0.3, 0.3, 0.05, 0.3, 2.0])
+    a = np.array([-1.0, -1.0, -1.0, -1.0, -1.0, 0.0])        # last: commanded 2 m/s, SUMO stopped it
+    v_next = np.array([0.0, 0.0, 0.0, 0.0, 0.5, 0.0])
+    h = halt_short(cfg, v=v, a_star=a, v_next=v_next, **kw)
+    assert h.tolist() == [1, 0, 0, 0, 0, 0]       # WE_16-like halt 11.4 m short; packed behind leader;
+    assert halt_short(cfg, v=v[:1], a_star=a[:1], v_next=v_next[:1], gated=np.array([True]),   # at the line;
+                      has_lead_next=np.array([False]), gap_next=np.array([np.nan]),           # standing;
+                      d_stop_next=np.array([1.5]))[0] == 1                                     # moving; SUMO's
+    r, parts = lower_step_reward(cfg, is_ev=np.array([True]), v=np.array([0.3]), a=np.array([-1.0]),
+                                 dist=np.array([0.1]), gated=np.array([False]), a_raw=np.array([-1.0]),
+                                 a_star=np.array([-1.0]), gap_next=np.array([np.nan]), v_next=np.array([0.0]),
+                                 has_lead_next=np.array([False]), d_stop_next=np.array([11.4]))
+    assert parts["halt"][0] == cfg.w_halt == 5.0
+    cfg.w_halt = 0.0
+    _, parts0 = lower_step_reward(cfg, is_ev=np.array([True]), v=np.array([0.3]), a=np.array([-1.0]),
+                                  dist=np.array([0.1]), gated=np.array([False]), a_raw=np.array([-1.0]),
+                                  a_star=np.array([-1.0]), gap_next=np.array([np.nan]), v_next=np.array([0.0]),
+                                  has_lead_next=np.array([False]), d_stop_next=np.array([11.4]))
+    assert parts0["halt"][0] == 0.0
+
+
+def test_phase_demand():
+    # README Departures 24: per phase, the road users it would release, summed over its green links.
+    from hrl.upper.state import PHASE_DEMAND_FEATURES, phase_demand, phase_green_links, upper_dim, upper_obs
+    cfg = HACConfig()
+    plan = plan_for("Concurrent", "permitted_right")
+    G = phase_green_links(plan)
+    assert not G[:, 0].any() and not G[:, 14].any()           # cyclists' right turns: green in every phase
+    l_car = int(np.flatnonzero(G[0] & G[1] & ~G[2])[0])       # a link of phase 0 and 1, not 2
+    l_bike = 15                                               # south bike through
+    out = phase_demand(cfg, plan, link=[l_car, l_car, l_bike, 0, -1], v=[0.0, 5.0, 0.0, 0.0, 0.0],
+                       bike=[False, False, True, True, False], ped_counts={plan.crossing_ids[0]: 3},
+                       lane_wait=np.arange(len(plan.lane_ids), dtype=float), ped_wait={plan.crossing_ids[0]: 400.0},
+                       extra_bikes=[(l_bike, 0.0), (l_bike, 3.0)])
+    assert out.shape == (plan.n_phases, PHASE_DEMAND_FEATURES)
+    assert out[0, 0] == out[1, 0] == 1 and out[2, 0] == 0 and out[0, 1] == 1     # halting / moving car
+    assert np.array_equal(out[:, 2], 2 * G[:, l_bike])                           # bike + halting junction cyclist
+    assert np.array_equal(out[:, 3], 3 * plan.B[:, 0])
+    k_ped = int(np.flatnonzero(plan.B[:, 0])[0])
+    assert out[k_ped, 4] == 400.0
+    s = upper_obs(cfg, plan, phase_k=0, g_elapsed=5.0, q=np.zeros(12), n=np.zeros(12), d=np.zeros(12),
+                  v=np.zeros(12), ped_counts={}, ped_delays={}, t_ped_elapsed=0.0, bike_q=np.zeros(8),
+                  bike_n=np.zeros(8), bike_d=np.zeros(8), phase_dem=out)
+    assert len(s) == upper_dim(cfg, plan)
+    print("test_phase_demand: ok")
 
 
 if __name__ == "__main__":

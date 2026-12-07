@@ -134,7 +134,8 @@ def test_residual_sees_regime():
     for name, code in (("red", RED), ("green", GREEN)):
         red = wm.red_regime(st, torch.full((1, 2), code))
         gap, v_l, has_l, virt = wm._leaders(st, red, no_yield, yield_x)
-        f[name] = wm.features(st, gap, v_l, has_l, virt, red, cfg.idm_v0)[0, 1]
+        _, lead_bike = wm._lead_type(st, has_l, virt)
+        f[name] = wm.features(st, gap, v_l, has_l, virt, red, cfg.idm_v0, lead_bike)[0, 1]
     differing = (f["red"] != f["green"]).nonzero().flatten().tolist()
     assert differing == [6], f"follower features should differ only in the regime flag, got {differing}"
     torch.manual_seed(0)
@@ -192,7 +193,77 @@ def test_unrolled_loss_applies_yield_points():
     assert with_yield < 1e-6 and without > 10.0
 
 
+def test_leader_type():
+    """cfg.wm_leader_type (README Departures 18): the residuals see whether the real leader is a
+    cyclist, and the cyclist backbone uses the real leader's length; wm_leader_type False is the
+    world model of before 5 Dec 2026 (7 inputs, the old centre distance)."""
+    from hrl.world_model.rollout import TYPE_BIKE, ResidualNet
+    cfg = HACConfig()
+    wm = LaneWorldModel(cfg)
+    assert wm.res_bike.net[0].in_features == ResidualNet.N_FEATURES + 1
+    # rows: [car, cyclist 3 m behind it], [cyclist, cyclist 3 m behind it]
+    lengths = torch.tensor([[5.0, 1.6], [1.6, 1.6]])
+    st = LaneState(torch.tensor([[-10.0, -18.0], [-10.0, -14.6]]), torch.tensor([[5.0, 5.0], [5.0, 5.0]]),
+                   lengths, torch.tensor([[TYPE_HDV, TYPE_BIKE], [TYPE_BIKE, TYPE_BIKE]]),
+                   torch.ones((2, 2), dtype=torch.bool), torch.zeros((2, 2)))
+    red = torch.zeros((2, 2), dtype=torch.bool)
+    gap, v_l, has_l, virt = wm._leaders(st, red, red, torch.full((2, 2), BIG))
+    assert torch.allclose(gap[:, 1], torch.tensor([3.0, 3.0]))
+    lead_len, lead_bike = wm._lead_type(st, has_l, virt)
+    assert lead_bike.tolist() == [[False, False], [False, True]]
+    assert torch.allclose(lead_len[:, 1], torch.tensor([5.0, 1.6]))
+    f = wm.features(st, gap, v_l, has_l, virt, red, cfg.idm_v0, lead_bike)
+    assert f.shape[-1] == 8 and f[1, 1, 7] == 1.0 and f[0, 1, 7] == 0.0
+    new = wm._bike_model(st.v, gap, has_l, virt, st.length, lead_len)[:, 1]
+    old = wm._bike_model(st.v, gap, has_l, virt, st.length)[:, 1]
+    # behind the 5 m car the centre distance is 1.7 m larger, so the cyclist may go faster;
+    # behind another cyclist nothing changes
+    assert float(new[0]) > float(old[0]) and torch.isclose(new[1], old[1])
+    legacy = LaneWorldModel(HACConfig(wm_leader_type=False))
+    assert legacy.res_hdv.net[0].in_features == ResidualNet.N_FEATURES
+    codes = torch.full((3, 2, 2), GREEN)
+    with torch.no_grad():
+        legacy.rollout(st, codes, torch.zeros((3, 2, 2), dtype=torch.bool), torch.full((2, 2), BIG),
+                       torch.full((2, 2), BIG), use_glosa=False)
+        wm.rollout(st, codes, torch.zeros((3, 2, 2), dtype=torch.bool), torch.full((2, 2), BIG),
+                   torch.full((2, 2), BIG), use_glosa=False)
+    print(f"cyclist 3 m behind a car: backbone {float(old[0]):+.2f} -> {float(new[0]):+.2f} m/s^2 with the real length")
+
+
+def test_bike_lane_residual_and_ped_arrivals():
+    """README Departures 19-20: cyclists in bike-lane rows follow the physics model alone and are
+    left out of the residual loss; pedestrian arrivals from the forecast join a predicted crossing's
+    count unless the option's phase serves it."""
+    from hrl.world_model.rollout import TYPE_BIKE
+    cfg = HACConfig()
+    wm = LaneWorldModel(cfg)
+    torch.nn.init.normal_(wm.res_bike.net[-1].weight)      # a residual that is not zero
+    mk = lambda bl: LaneState(torch.tensor([[-20.0]]), torch.tensor([[4.0]]), torch.tensor([[1.6]]),  # noqa: E731
+                              torch.tensor([[TYPE_BIKE]]), torch.ones((1, 1), dtype=torch.bool), torch.zeros((1, 1)),
+                              bike_lane=torch.tensor([[bl]]))
+    codes, ya, big = torch.full((4, 1, 1), GREEN), torch.zeros((4, 1, 1), dtype=torch.bool), torch.full((1, 1), BIG)
+    with torch.no_grad():
+        x_lane = wm.rollout(mk(True), codes, ya, big, big, use_glosa=False)[0][-1]
+        x_lane_phys = wm.rollout(mk(True), codes, ya, big, big, use_glosa=False, use_residual=False)[0][-1]
+        x_shared = wm.rollout(mk(False), codes, ya, big, big, use_glosa=False)[0][-1]
+    assert torch.allclose(x_lane, x_lane_phys) and not torch.allclose(x_shared, x_lane_phys)
+    # pedestrian arrivals: forecast of 5 s slots, 2 then 4 pedestrians
+    me = SimpleNamespace(cfg=cfg, _ped_forecast={"slot": 5.0, "arrivals": {"a": np.array([2.0, 4.0, 0, 0, 0, 0]),
+                                                                           "b": np.zeros(6)}},
+                         plan=SimpleNamespace(crossing_green=lambda k, c: c == "b"))
+    arr = WorldModelPlanner._ped_arrivals(me, 0.0, 7.5)          # all of slot 1, half of slot 2
+    assert abs(arr["a"] - 4.0) < 1e-9 and arr["b"] == 0.0
+    tracker = SimpleNamespace(begin_green=lambda k, p: None, advance=lambda dt, g: None)
+    _, counts, delays = WorldModelPlanner._advance_prediction(me, tracker, {"a": 1, "b": 3}, {"a": 10.0, "b": 8.0},
+                                                              4, [0] * 15, 0, arr)
+    assert counts == {"a": 5.0, "b": 0} and abs(delays["a"] - (1 * 17.5 + 4 * 3.75) / 5) < 1e-9
+    assert WorldModelPlanner._advance_ped_wait(me, {"a": 0.0, "b": 0.0}, 4, [0] * 15, arr) == {"a": 3.75, "b": 0.0}
+    print("bike-lane cyclists: physics only; arrivals 4.0 added at crossing a (mean wait 6.5 s)")
+
+
 if __name__ == "__main__":
+    test_bike_lane_residual_and_ped_arrivals()
+    test_leader_type()
     test_red_then_green_discharge()
     test_glosa_coasts_on_red()
     test_backstop_holds_on_red()

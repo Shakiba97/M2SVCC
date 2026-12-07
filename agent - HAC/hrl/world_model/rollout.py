@@ -35,10 +35,13 @@ class LaneState:
     # yet, i.e. decided at the next step from the current state):
     held: torch.Tensor = None        # [B, N] bool: in red_regime since its light was last green
     committed: torch.Tensor = None   # [B, N] bool: could not stop at its yellow, let through
+    # [B, 1] bool: the row is a bike lane (planner._lane_batch, ModelBuffer.build_batch); None = unknown.
+    # With cfg.wm_bike_residual_shared_only its cyclists follow the physics model alone.
+    bike_lane: torch.Tensor = None
 
     def clone(self):
         return LaneState(self.x.clone(), self.v.clone(), self.length, self.vtype, self.valid, self.delay.clone(),
-                         self.held, self.committed)
+                         self.held, self.committed, self.bike_lane)
 
 
 def delay_gain(cfg, v_new, bike):
@@ -53,12 +56,12 @@ def delay_gain(cfg, v_new, bike):
 
 
 class ResidualNet(nn.Module):
-    N_FEATURES = 7
+    N_FEATURES = 7          # features() without the leader type (cfg.wm_leader_type False)
 
-    def __init__(self, hidden=64, scale=2.0):
+    def __init__(self, hidden=64, scale=2.0, n_features=N_FEATURES):
         super().__init__()
         self.scale = scale
-        self.net = nn.Sequential(nn.Linear(self.N_FEATURES, hidden), nn.Tanh(),
+        self.net = nn.Sequential(nn.Linear(n_features, hidden), nn.Tanh(),
                                  nn.Linear(hidden, hidden), nn.Tanh(), nn.Linear(hidden, 1))
         nn.init.zeros_(self.net[-1].weight)   # start exactly at the physics backbone
         nn.init.zeros_(self.net[-1].bias)
@@ -74,8 +77,10 @@ class LaneWorldModel(nn.Module):
         # One HDV residual for both signal regimes; the regime is an input feature (see features()).
         # This replaces the methodology's separate T_red / T_green nets: it shares the
         # car-following correction common to both regimes instead of learning it twice.
-        self.res_hdv = ResidualNet(cfg.residual_hidden, cfg.residual_scale)
-        self.res_bike = ResidualNet(cfg.residual_hidden, cfg.residual_scale)
+        # cfg.wm_leader_type adds the "leader is a cyclist" input (README Departures 18).
+        n_f = ResidualNet.N_FEATURES + int(cfg.wm_leader_type)
+        self.res_hdv = ResidualNet(cfg.residual_hidden, cfg.residual_scale, n_f)
+        self.res_bike = ResidualNet(cfg.residual_hidden, cfg.residual_scale, n_f)
 
     # ------------------------------------------------------------ components
     def _leaders(self, st, red, yield_active, yield_x):
@@ -96,13 +101,24 @@ class LaneWorldModel(nn.Module):
         has_l = gap < BIG / 2
         return gap, v_l, has_l, virt
 
+    @staticmethod
+    def _lead_type(st, has_l, virt):
+        """(L_l, lead_bike): the length of each road user's real leader (the one ahead in its row)
+        and whether that leader is a cyclist. With a virtual leader (red stop line, yield point) or
+        none, L_l is the road user's own length and lead_bike False."""
+        B = st.x.shape[0]
+        L_ahead = torch.cat([st.length[:, :1], st.length[:, :-1]], 1)
+        t_ahead = torch.cat([torch.full((B, 1), -1, dtype=st.vtype.dtype), st.vtype[:, :-1]], 1)
+        real = has_l & ~virt
+        return torch.where(real, L_ahead, st.length), real & (t_ahead == TYPE_BIKE)
+
     def _idm(self, v, gap, v_l, has_l):
         c = self.cfg
         s_star = c.idm_s0 + torch.relu(v * c.idm_T + v * (v - v_l) / (2 * (c.a_max * c.idm_b_comf) ** 0.5))
         inter = torch.where(has_l, (s_star / torch.clamp(gap, min=0.1)) ** 2, torch.zeros_like(v))
         return c.a_max * (1 - (torch.clamp(v, min=0) / c.idm_v0) ** c.idm_delta - inter)
 
-    def _bike_model(self, v, gap, has_l, virt, length):
+    def _bike_model(self, v, gap, has_l, virt, length, lead_length=None):
         """The repo's cyclist model (M2SVCC Eq. 1-2, environment/single_intersection.py): desired
         speed k (d_c - d_min) from the centre distance d_c to the leader, capped at v_max, relaxed
         over bike_tau, plus the repulsion -A exp(-gap / B) / mass. No leader: accelerate to v_max.
@@ -111,9 +127,16 @@ class LaneWorldModel(nn.Module):
         line). Here a red stop line or a pedestrian yield point is a standing leader, and the
         desired speed is also capped at sqrt(2 b_comf (gap - d_s)), the speed from which the
         cyclist can still stop there at bike_b_comf; with the following rule alone it would start
-        braking only about 7 m before the line."""
+        braking only about 7 m before the line.
+
+        lead_length (cfg.wm_leader_type): the real leader's length (_lead_type), so the centre
+        distance is gap + (length + lead_length) / 2; None: gap + length, as if the leader were as
+        long as the cyclist (the repo's model, written for cyclists following cyclists)."""
         c = self.cfg
-        d_c = gap + length                                   # centre distance for two equal lengths
+        if lead_length is None:
+            d_c = gap + length                               # centre distance for two equal lengths
+        else:
+            d_c = gap + 0.5 * (length + lead_length)
         v_des = torch.clamp(c.bike_k * (d_c - c.bike_dmin), min=0.0, max=c.bike_v_max)
         v_stop = torch.sqrt(2 * c.bike_b_comf * torch.clamp(gap - c.d_s, min=0.0))
         v_des = torch.where(virt, torch.minimum(v_des, v_stop), v_des)
@@ -123,10 +146,11 @@ class LaneWorldModel(nn.Module):
         return (v_des - v) / c.bike_tau + repulse
 
     @staticmethod
-    def features(st, gap, v_l, has_l, virt, red, v0):
+    def features(st, gap, v_l, has_l, virt, red, v0, lead_bike=None):
         """Residual inputs. `red` (the red_regime flag) is the only signal information: without it
-        a road user queued behind a real leader looks the same under red and green."""
-        return torch.stack([
+        a road user queued behind a real leader looks the same under red and green. lead_bike
+        (cfg.wm_leader_type, _lead_type): the real leader is a cyclist, an eighth input."""
+        parts = [
             st.v / v0,
             torch.clamp(gap, 0, 100) / 100,
             (st.v - v_l) / v0 * has_l,
@@ -134,7 +158,10 @@ class LaneWorldModel(nn.Module):
             has_l.float(),
             virt.float(),
             red.float(),
-        ], dim=-1)
+        ]
+        if lead_bike is not None:
+            parts.append(lead_bike.float())
+        return torch.stack(parts, dim=-1)
 
     def regime(self, st, code):
         """(red, held, committed): red_regime this step and the yellow decision after it.
@@ -185,11 +212,18 @@ class LaneWorldModel(nn.Module):
             v_tgt = torch.clamp(d / torch.clamp(t_to_green, min=dt), max=c.idm_v0)
             a_cav = torch.where(need, torch.minimum(a_cf, (v_tgt - st.v) / c.glosa_tau), a_idm)
 
-        a_hdv, a_bike = a_idm, self._bike_model(st.v, gap, has_l, virt, st.length)
+        if c.wm_leader_type:          # README Departures 18
+            lead_len, lead_bike = self._lead_type(st, has_l, virt)
+        else:
+            lead_len, lead_bike = None, None
+        a_hdv, a_bike = a_idm, self._bike_model(st.v, gap, has_l, virt, st.length, lead_len)
         if use_residual:
-            f = self.features(st, gap, v_l, has_l, virt, red, c.idm_v0)
+            f = self.features(st, gap, v_l, has_l, virt, red, c.idm_v0, lead_bike)
             a_hdv = a_hdv + self.res_hdv(f)
-            a_bike = a_bike + self.res_bike(f)
+            r_bike = self.res_bike(f)
+            if c.wm_bike_residual_shared_only and st.bike_lane is not None:    # README Departures 20
+                r_bike = torch.where(st.bike_lane, torch.zeros_like(r_bike), r_bike)
+            a_bike = a_bike + r_bike
 
         bike = st.vtype == TYPE_BIKE
         a = torch.where(st.vtype == TYPE_CAV, a_cav, torch.where(st.vtype == TYPE_HDV, a_hdv, a_bike))
@@ -224,7 +258,7 @@ class LaneWorldModel(nn.Module):
             delay = st.delay + gain
         else:                               # SUMO waiting time: reset on moving
             delay = torch.where(v_new < 0.1, st.delay + gain, torch.zeros_like(st.delay))
-        return LaneState(x_new, v_new, st.length, st.vtype, st.valid, delay, held, committed)
+        return LaneState(x_new, v_new, st.length, st.vtype, st.valid, delay, held, committed, st.bike_lane)
 
     def red_distance(self, st, xs, vs, codes, T):
         """Meters each road user moves in red_regime over the first T steps of a rollout of st

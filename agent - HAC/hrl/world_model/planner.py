@@ -15,6 +15,7 @@ import numpy as np
 import torch
 
 from ..upper.signal_plan import GREEN
+from ..upper.state import phase_demand
 from .rollout import BIG, TYPE_BIKE, TYPE_CAV, TYPE_HDV, LaneState
 from .yields import yield_points
 
@@ -55,7 +56,8 @@ class WorldModelPlanner:
                 links[b, n] = obs["link"][i] if obs["x"][i] < 0 else -1
                 where[obs["ids"][i]] = (b, n)
         t = torch.from_numpy
-        return LaneState(t(x), t(v), t(L), t(vt), t(valid), t(delay)), links, where
+        bike_lane = torch.from_numpy(np.arange(B)[:, None] >= len(self.plan.lane_ids))   # rows after the car lanes
+        return LaneState(t(x), t(v), t(L), t(vt), t(valid), t(delay), bike_lane=bike_lane), links, where
 
     def _codes(self, timeline, links):
         """Signal code of every road user at every step of a state-index timeline -> [T, B, N]."""
@@ -91,12 +93,67 @@ class WorldModelPlanner:
                         torch.full((st.x.shape[0],), float("nan")))
         return q, n, d, v
 
-    def _predicted_upper(self, st, tracker, ped_counts, ped_delays, lane_wait=None):
+    def _predicted_upper(self, st, tracker, ped_counts, ped_delays, lane_wait=None, ped_wait=None, links=None):
         J = len(self.plan.lane_ids)
         q, n, d, v = self._row_stats(st)
         v = torch.nan_to_num(v[:J], nan=self.cfg.v_max)
+        pdem = None
+        if self.cfg.upper_state_phase_demand and links is not None:     # README Departures 24
+            before = (st.valid & (st.x < 0)).numpy()
+            lk = np.asarray(links)
+            pdem = phase_demand(self.cfg, self.plan, link=lk[before], v=st.v.numpy()[before],
+                                bike=(st.vtype == TYPE_BIKE).numpy()[before], ped_counts=ped_counts,
+                                lane_wait=lane_wait, ped_wait=ped_wait)
         return self._upper_state(tracker, q[:J].numpy(), n[:J].numpy(), d[:J].numpy(), v.numpy(), ped_counts,
-                                 ped_delays, q[J:].numpy(), n[J:].numpy(), d[J:].numpy(), lane_wait=lane_wait)
+                                 ped_delays, q[J:].numpy(), n[J:].numpy(), d[J:].numpy(), lane_wait=lane_wait,
+                                 ped_wait=ped_wait, phase_dem=pdem)
+
+    def _advance_ped_wait(self, ped_wait, k, schedule, arrivals=None):
+        """Each crossing's longest pedestrian wait at the end of an option (as _advance_prediction
+        moves the counts and mean waits): 0 for a crossing green in phase k, the option's length
+        longer for one where someone waits; with arrivals (_ped_arrivals) a crossing nobody waited
+        at gets half the option's length (its arrivals' mean wait)."""
+        d = len(schedule) * self.cfg.dt
+        out = {}
+        for c, w in (ped_wait or {}).items():
+            if self.plan.crossing_green(k, c):
+                out[c] = 0.0
+            elif w > 0:
+                out[c] = w + d
+            else:
+                out[c] = 0.5 * d if arrivals and arrivals.get(c, 0.0) > 0 else 0.0
+        return out
+
+    def _ped_arrivals(self, t0, t1):
+        """Pedestrians expected to reach each crossing between t0 and t1 s from now, from the
+        repo's constant-speed forecast (SUMOEnv.pedestrian_forecast, cfg.wm_ped_forecast): each
+        forecast step counts in proportion to its overlap with [t0, t1]. None without a forecast."""
+        fc = getattr(self, "_ped_forecast", None)
+        if not fc or t1 <= t0:
+            return None
+        slot = fc["slot"]
+        out = {}
+        for c, arr in fc["arrivals"].items():
+            lo = np.arange(len(arr)) * slot
+            overlap = np.clip(np.minimum(lo + slot, t1) - np.maximum(lo, t0), 0.0, slot) / slot
+            out[c] = float((np.asarray(arr, float) * overlap).sum())
+        return out
+
+    def _predicted_ped_wait_charge(self, ped_wait, schedule):
+        """The pedestrian starvation charge (upper/reward.py ped_wait_cost_rate) integrated over an
+        option: each served crossing's longest wait grows until its walk starts (_ped_wait_seconds)."""
+        cfg = self.cfg
+        if cfg.ped_wait_slope <= 0:
+            return 0.0
+        total = 0.0
+        for c in self.plan.served_crossings:
+            w0 = (ped_wait or {}).get(c, 0.0)
+            if w0 <= 0:
+                continue
+            t = np.arange(1, int(round(self._ped_wait_seconds(schedule, c) / cfg.dt)) + 1) * cfg.dt
+            charge = np.minimum(cfg.ped_wait_slope * np.maximum(0.0, w0 + t - cfg.ped_wait_grace), cfg.ped_wait_cap)
+            total += float(charge.sum() * cfg.dt)
+        return total
 
     def _lane_green_steps(self, schedule):
         """(len(schedule), J) bool: car lane j has a green (G or g) link in the schedule's state at step p."""
@@ -140,9 +197,12 @@ class WorldModelPlanner:
                     return p * self.cfg.dt
         return len(schedule) * self.cfg.dt
 
-    def _advance_prediction(self, tracker, ped_counts, ped_delays, k, schedule, n_clear):
+    def _advance_prediction(self, tracker, ped_counts, ped_delays, k, schedule, n_clear, arrivals=None):
         """Tracker, pedestrian counts N_m and mean waits D_m at the end of the option: a crossing
-        green in phase k is cleared; elsewhere the same pedestrians wait the option's length longer."""
+        green in phase k is cleared; elsewhere the same pedestrians wait the option's length longer.
+        arrivals (_ped_arrivals, cfg.wm_ped_forecast): pedestrians expected to reach each crossing
+        during the option join its count there (they walk on if phase k serves it), waiting half
+        the option on average."""
         tr = copy.copy(tracker)
         tr.begin_green(k, ped_counts)
         for p in range(len(schedule)):
@@ -151,6 +211,12 @@ class WorldModelPlanner:
         cleared = {c: self.plan.crossing_green(k, c) for c in ped_counts}
         counts = {c: (0 if cleared[c] else n) for c, n in ped_counts.items()}
         delays = {c: (ped_delays.get(c, 0.0) + d if counts[c] else 0.0) for c in ped_counts}
+        if arrivals:
+            for c, a in arrivals.items():
+                if c in counts and a > 0 and not cleared[c]:
+                    n0 = counts[c]
+                    counts[c] = n0 + a
+                    delays[c] = (n0 * delays[c] + a * 0.5 * d) / (n0 + a)
         return tr, counts, delays
 
     @torch.no_grad()
@@ -159,8 +225,14 @@ class WorldModelPlanner:
         seq = [(k1, sched1, n_clear1)]
         if self.cfg.H_w <= 1:
             return seq
-        tracker, peds, delays = self._advance_prediction(self.tracker, ped_counts, ped_delays, k1, sched1, n_clear1)
+        t1 = len(sched1) * self.cfg.dt          # end of the current option, s from now
+        arr = self._ped_arrivals(0.0, t1)        # README Departures 19 (None without the forecast)
+        tracker, peds, delays = self._advance_prediction(self.tracker, ped_counts, ped_delays, k1, sched1, n_clear1,
+                                                         arr)
         lw = self._advance_lane_wait(getattr(self, "_lane_wait", None), k1, sched1)
+        pw = self._advance_ped_wait(getattr(self, "_ped_wait", None), k1, sched1, arr)
+        # what is scored at the next decisions (hac_loop._score_phase_prediction)
+        self._seq_pred = {"k_now": int(k1), "k": [], "peds": dict(peds)}
         state, prev = st, k1
         for _ in range(2, self.cfg.H_w + 1):
             if self.phase_prediction == "hold":
@@ -170,12 +242,16 @@ class WorldModelPlanner:
                 codes = self._codes(timeline, links)
                 ya, yx = self._yield(timeline, links, peds)
                 _, _, state = self.wm.rollout(state, codes, ya, yx, self._green_start(codes, state), use_glosa=False)
-                k = self.upper.act(self._predicted_upper(state, tracker, peds, delays, lw), tracker.mask(),
+                k = self.upper.act(self._predicted_upper(state, tracker, peds, delays, lw, pw, links), tracker.mask(),
                                    deterministic=True)
             sched, n_clear = self.plan.option_schedule(prev, k, self.n_window)
             seq.append((k, sched, n_clear))
-            tracker, peds, delays = self._advance_prediction(tracker, peds, delays, k, sched, n_clear)
+            self._seq_pred["k"].append(int(k))
+            t0, t1 = t1, t1 + len(sched) * self.cfg.dt
+            arr = self._ped_arrivals(t0, t1)
+            tracker, peds, delays = self._advance_prediction(tracker, peds, delays, k, sched, n_clear, arr)
             lw = self._advance_lane_wait(lw, k, sched)
+            pw = self._advance_ped_wait(pw, k, sched, arr)
             prev = k
         return seq
 
@@ -199,9 +275,13 @@ class WorldModelPlanner:
         timeline = [idx for _, sched, _ in seq for idx in sched]
         codes = self._codes(timeline, links)
         ya, yx = self._yield(timeline, links, ped_counts)
-        xs, vs, _ = self.wm.rollout(st, codes, ya, yx, self._green_start(codes, st), use_glosa=True)
+        green_start = self._green_start(codes, st)
+        xs, vs, _ = self.wm.rollout(st, codes, ya, yx, green_start, use_glosa=True)
         T1 = len(sched1)
         red_moved = self.wm.red_distance(st, xs, vs, codes, T1)              # [B, N]
+        horizon = len(timeline) * self.cfg.dt         # beyond the plan: no green predicted
+        self._green_at = {obs["ids"][i]: float(green_start[where[obs["ids"][i]]]) for i in cav_before
+                          if float(green_start[where[obs["ids"][i]]]) < horizon}
         for i in cav_before:
             b, n = where[obs["ids"][i]]
             s_ref = float(obs["odo"][i] + (xs[T1, b, n] - st.x[b, n]))
@@ -216,7 +296,8 @@ class WorldModelPlanner:
             red_caps[obs["ids"][i]] = cap
         x_end, v_end = xs[T1], vs[T1]
         halting = (st.valid & (x_end < 0) & (v_end < 0.1)).sum(1)[:len(self.plan.lane_ids)]
-        self.wm_pred = {"x": {vid: (float(x_end[b, n]), int(st.vtype[b, n])) for vid, (b, n) in where.items()
+        J = len(self.plan.lane_ids)
+        self.wm_pred = {"x": {vid: (float(x_end[b, n]), int(st.vtype[b, n]), b >= J) for vid, (b, n) in where.items()
                               if int(st.vtype[b, n]) != TYPE_CAV},
                         "halting": halting.numpy().astype(float)}
         return targets, red_caps
@@ -231,9 +312,12 @@ class WorldModelPlanner:
             codes = self._codes(sched, links)
             ya, yx = self._yield(sched, links, ped_counts)
             xs, vs, end = self.wm.rollout(st, codes, ya, yx, self._green_start(codes, st), use_glosa=True)
-            tr, peds, delays = self._advance_prediction(self.tracker, ped_counts, ped_delays, int(k), sched, n_clear)
+            arr = self._ped_arrivals(0.0, len(sched) * self.cfg.dt)
+            tr, peds, delays = self._advance_prediction(self.tracker, ped_counts, ped_delays, int(k), sched, n_clear,
+                                                        arr)
             lw = self._advance_lane_wait(getattr(self, "_lane_wait", None), int(k), sched)
-            s_next = self._predicted_upper(end, tr, peds, delays, lw)
+            pw = self._advance_ped_wait(getattr(self, "_ped_wait", None), int(k), sched, arr)
+            s_next = self._predicted_upper(end, tr, peds, delays, lw, pw, links)
             d = len(sched) * self.cfg.dt
             J = len(self.plan.lane_ids)
             if self.cfg.upper_delay_charge == "new":     # delay gained during the option
@@ -249,7 +333,8 @@ class WorldModelPlanner:
             switch = self.cfg.switch_cost * (n_clear > 0)
             # the starvation charge of the option, as r_upper charges it (README Departures 10)
             wait = self._predicted_wait_charge(getattr(self, "_lane_wait", None), sched)
-            r = -self.cfg.upper_reward_scale * (a * (veh + wait) + b * ped + g * bike + switch)
+            ped_wait = self._predicted_ped_wait_charge(getattr(self, "_ped_wait", None), sched)   # Departures 17
+            r = -self.cfg.upper_reward_scale * (a * (veh + wait) + b * (ped + ped_wait) + g * bike + switch)
             score = r + self.cfg.gamma_up ** (d / self.cfg.window) * float(self.upper.value(s_next, tr.mask())[0])
             if score > best_score:
                 best, best_score = int(k), score

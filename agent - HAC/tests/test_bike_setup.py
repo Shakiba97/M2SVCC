@@ -98,7 +98,13 @@ def test_state_sizes():
     cfg = HACConfig()
     exc, con = plan_for("Exclusive", ""), plan_for("Concurrent", "delayed_turn")
     # phase one-hot + g_elapsed + 4 x 12 car lanes + 2 x served crossings + t_ped + 3 x 8 bike lanes
-    assert upper_dim(cfg, exc) == 9 + 1 + 48 + 12 + 1 + 24 + 12
+    # + 12 car lanes' longest waits + served crossings' longest waits (README Departures 10, 17)
+    # + 5 per-phase demand sums per phase (Departures 24)
+    assert upper_dim(cfg, exc) == 9 + 1 + 48 + 12 + 1 + 24 + 12 + 6 + 5 * 9
+    assert upper_dim(cfg, con) == 8 + 1 + 48 + 8 + 1 + 24 + 12 + 4 + 5 * 8
+    cfg.upper_state_phase_demand = False     # the S_upper of before 7 Dec 2026
+    assert upper_dim(cfg, con) == 8 + 1 + 48 + 8 + 1 + 24 + 12 + 4
+    cfg.upper_state_ped_wait = False         # the S_upper of before 5 Dec 2026
     assert upper_dim(cfg, con) == 8 + 1 + 48 + 8 + 1 + 24 + 12
     assert lower_dim(exc.n_phases) == 20 and lower_dim(con.n_phases) == 19
     print("ok  test_state_sizes")
