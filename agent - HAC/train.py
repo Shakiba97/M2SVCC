@@ -19,12 +19,14 @@ import time
 import torch
 
 from common_cli import parser, setup
-from hrl.runner import build_agents, episode_seed, episode_traffic, load_checkpoint, run_episode, save_checkpoint
+from hrl.runner import (build_agents, episode_seed, episode_traffic, load_checkpoint, run_episode, save_checkpoint,
+                        warm_start)
 from hrl.world_model.data import ModelBuffer
 from hrl.world_model.training import train_residuals, validate
 
 LOG_FIELDS = ["episode", "seed", "ped_gamma", "bike_gamma", "sim_steps", "wall_s", "veh_waiting_time", "veh_time_loss",
               "ped_time_loss", "bike_time_loss", "bike_waiting_time", "queue_m", "bike_queue_m", "rt_conflicts",
+              "rt_conflicts_moving",
               "bike_veh_conflicts", "veh_veh_conflicts", "fuel_cav_mg", "r_lower_sum", "r_upper_sum",
               "upper_decisions", "phase_changes", "masked_decisions", "lower_steps", "cbf_intervention_rate",
               "cbf_infeasible", "red_infeasible", "cbf_raise_rate", "cbf_speed_clips", "cbf_interventions_red",
@@ -52,11 +54,11 @@ LOG_FIELDS = ["episode", "seed", "ped_gamma", "bike_gamma", "sim_steps", "wall_s
               "last_word_steps", "a_raw_mean", "a_raw_std", "a_raw_saturation", "lower_random_steps",
               "lower_pi_loss", "lower_q_mean", "lower_entropy", "lower_updates",
               # upper level: reward by term, weights, how phases were chosen, SAC diagnostics
-              "upper_cost_veh", "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "veh_wait_max",
+              "upper_cost_veh", "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "upper_cost_wait_prio", "veh_wait_max",
               "upper_cost_ped_wait", "ped_wait_max_now",
               "upper_switch_penalty", "upper_cbf_penalty",
               "weight_veh", "weight_ped", "weight_bike", "decisions_policy", "decisions_random", "upper_pi_loss",
-              "upper_q_mean", "upper_entropy_ratio", "upper_updates", "max_green_outs", "upper_nonfinite_rows", "wm_nonfinite_targets",
+              "upper_q_mean", "upper_entropy_ratio", "upper_updates", "max_green_outs", "gap_outs", "upper_nonfinite_rows", "wm_nonfinite_targets",
               # world model: online error at each option's end, and the episode's held-out check
               "wm_online_hdv_pos_rmse", "wm_online_hdv_pos_bias", "wm_online_bike_pos_rmse", "wm_online_bike_pos_bias",
               "wm_online_bike_shared_pos_rmse", "wm_online_bike_lane_pos_rmse", "wm_val_bike_shared_pos_rmse_10s",
@@ -96,10 +98,14 @@ def main():
     p = parser(__doc__)
     p.add_argument("--resume", action="store_true", help="continue from runs/<run>/checkpoints/latest.pt")
     p.add_argument("--world-model", help="world_model.pt from Stage 0 (default: runs/<run>/world_model.pt)")
+    p.add_argument("--init-from", help="start from a trained checkpoint's networks (README Departures 29): lower "
+                                       "SAC and world model as saved, upper with zero weights on new S_upper inputs")
     p.add_argument("--init-upper", help="MPC warm start of the upper level: upper_mpc_init.pt from "
                                         "pretrain_upper_from_mpc.py (lower level unchanged)")
     args = p.parse_args()
     cfg, run_dir = setup(args)
+    if args.init_from:
+        cfg.init_from = os.path.abspath(args.init_from)
     if args.init_upper:
         cfg.upper_init = os.path.abspath(args.init_upper)  ## to know that a warm start is active. When it is: - there are no random-phase episodes - the actor is frozen for the first 3 episodes
     ck_dir = os.path.join(run_dir, "checkpoints")
@@ -129,6 +135,11 @@ def main():
             print(f"loaded Stage 0 world model {wm_path}")
         else:
             print("WARNING: no Stage 0 world model found; HDV residuals start at zero (pure IDM backbone)")
+        if cfg.init_from:
+            ck0 = warm_start(cfg.init_from, lower, upper, wm, scenario)
+            print(f"warm start from {cfg.init_from} (episode {ck0.get('episode')}): lower SAC and world model as "
+                  f"saved, upper with {ck0['upper_new_inputs']} new zero-weight inputs, alpha_upper "
+                  f"{float(upper.alpha.detach()):.3g}; no random-phase episodes or random CAV actions")
         if cfg.upper_init:
         ### new run, MPC warm-start of the upper level
             init = torch.load(cfg.upper_init, weights_only=False)
@@ -145,6 +156,9 @@ def main():
                   f"episodes, actor frozen for the first {cfg.upper_actor_freeze_episodes} episodes")
     ### adding MPC transitions to buffer (in both new and resumed runs(replay buffer is empty at resumed at first so mpc helps))
     if cfg.upper_init and cfg.upper_init_preload:
+        if upper.relabel:
+            raise SystemExit("upper_init_preload: recorded MPC rows have no cost terms for preference "
+                             "relabelling; set pref_relabel=False (README Departures 29)")
         if os.path.exists(cfg.upper_init):
             upper.buffer.add_batch(**torch.load(cfg.upper_init, weights_only=False)["rows"])
             print(f"B_upper starts with {upper.buffer.size} recorded MPC transitions")

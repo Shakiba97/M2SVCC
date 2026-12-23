@@ -2,7 +2,7 @@
 import argparse
 import traci
 from configs.set_parameters import set_parameters
-from environment.single_intersection import SingleIntersection
+from environment.single_intersectionca import SingleIntersection
 from agent.mpc_agent import MpcAgent
 
 

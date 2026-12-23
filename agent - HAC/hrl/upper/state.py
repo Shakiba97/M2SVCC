@@ -81,6 +81,8 @@ def upper_obs(cfg, plan, *, phase_k, g_elapsed, q, n, d, v, ped_counts, ped_dela
     if cfg.upper_state_phase_demand:  # per-phase sums (README Departures 24); zeros if not given
         pdm = np.zeros((plan.n_phases, PHASE_DEMAND_FEATURES)) if phase_dem is None else np.asarray(phase_dem, float)
         parts.append(np.concatenate([pdm[:, :2] / 20.0, pdm[:, 2:4] / 10.0, np.minimum(pdm[:, 4:5] / 300.0, 3.0)], 1))
+    if cfg.upper_state_wait_sum:      # each car lane's built-up delay n_j d_j (README Departures 27)
+        parts.append(np.minimum(np.asarray(n, float) * np.asarray(d, float) / 600.0, 5.0))
     if cfg.preference_conditioned:
         parts.append(weights if weights is not None else [cfg.alpha, cfg.beta, cfg.gamma_bike])
     return np.concatenate([np.asarray(p, np.float32).ravel() for p in parts])
@@ -91,4 +93,5 @@ def upper_dim(cfg, plan):
             + 3 * len(plan.bike_lane_ids) + (3 if cfg.preference_conditioned else 0)
             + (len(plan.lane_ids) if cfg.upper_state_lane_wait else 0)
             + (len(plan.served_crossings) if cfg.upper_state_ped_wait else 0)
-            + (PHASE_DEMAND_FEATURES * plan.n_phases if cfg.upper_state_phase_demand else 0))
+            + (PHASE_DEMAND_FEATURES * plan.n_phases if cfg.upper_state_phase_demand else 0)
+            + (len(plan.lane_ids) if cfg.upper_state_wait_sum else 0))

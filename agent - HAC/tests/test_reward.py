@@ -427,6 +427,147 @@ def test_phase_demand():
     print("test_phase_demand: ok")
 
 
+def test_gap_out():
+    # README Departures 26: holding an emptied phase is illegal while someone waits at red.
+    from hrl.upper.masking import PhaseTracker, gap_out_state
+    from hrl.upper.state import phase_green_links
+    from hac_config import LEGACY_DEFAULTS
+    assert HACConfig().gap_out == 3.0 and LEGACY_DEFAULTS["gap_out"] == 0.0
+    cfg = HACConfig()
+    plan = plan_for("Concurrent", "permitted_right")
+    G = phase_green_links(plan)
+    l_in = int(np.flatnonzero(G[1])[0])                          # a link phase 1 serves
+    l_out = int(np.flatnonzero(G[4] & ~G[1])[0])                 # a link phase 4 serves, phase 1 does not
+    kw = dict(ped_counts={})
+    # a car standing at red for phase 4, nobody on phase 1's links: not served, waiting
+    assert gap_out_state(cfg, plan, 1, link=[l_out], dist=[5.0], v=[0.0], **kw) == (False, True)
+    # a car 30 m from the line on a phase-1 link counts as served; at 60 m it does not
+    assert gap_out_state(cfg, plan, 1, link=[l_out, l_in], dist=[5.0, 30.0], v=[0.0, 12.0], **kw) == (True, True)
+    assert gap_out_state(cfg, plan, 1, link=[l_out, l_in], dist=[5.0, 60.0], v=[0.0, 12.0], **kw) == (False, True)
+    # the car at red still moving: no one waits
+    assert gap_out_state(cfg, plan, 1, link=[l_out], dist=[50.0], v=[8.0], **kw) == (False, False)
+    # a pedestrian waiting for a crossing phase 1 serves / does not serve
+    c1 = next(c for c in plan.crossing_ids if G[1, plan.crossing_link[c]])
+    c_red = next(c for c in plan.crossing_ids if G[:, plan.crossing_link[c]].any() and not G[1, plan.crossing_link[c]])
+    assert gap_out_state(cfg, plan, 1, link=[], dist=[], v=[], ped_counts={c1: 2}) == (True, False)
+    assert gap_out_state(cfg, plan, 1, link=[], dist=[], v=[], ped_counts={c_red: 1}) == (False, True)
+    # tracker: forced hold first, then the gap-out removes the current phase
+    tr = PhaseTracker(cfg, plan)
+    tr.begin_green(1, {})
+    tr.advance(2.0, True)
+    tr.gap_block = True
+    assert tr.mask()[1] == 1 and tr.mask().sum() == 1          # min green 5 s still holds
+    tr.advance(4.0, True)
+    assert tr.mask()[1] == 0 and tr.mask().sum() == plan.n_phases - 1
+    tr.note_service(0.5, False); tr.note_service(0.5, False)
+    assert tr.empty_s == 1.0
+    tr.note_service(0.5, True)
+    assert tr.empty_s == 0.0
+    tr.note_service(1.0, False)
+    tr.begin_green(4, {})
+    assert tr.empty_s == 0.0                                    # a new phase restarts the timer
+    print("test_gap_out: ok")
+
+
+def test_wait_priority():
+    # README Departures 27: built-up delay / 60 per second, as the MPC's f_delay; state n_j d_j / 600.
+    from hrl.upper.reward import wait_priority_rate
+    from hrl.upper.state import upper_dim, upper_obs
+    from hac_config import LEGACY_DEFAULTS
+    cfg = HACConfig()
+    assert cfg.wait_priority == 60.0 and cfg.upper_state_wait_sum
+    assert LEGACY_DEFAULTS["wait_priority"] == 0.0 and LEGACY_DEFAULTS["upper_state_wait_sum"] is False
+    n, d = np.zeros(12), np.zeros(12)
+    n[2], d[2] = 3, 40.0                    # 3 cars, 40 s built-up delay each
+    n[7], d[7] = 1, 120.0
+    assert abs(wait_priority_rate(cfg, n, d) - (120.0 + 120.0) / 60.0) < 1e-9
+    cfg_off = HACConfig(); cfg_off.wait_priority = 0.0
+    assert wait_priority_rate(cfg_off, n, d) == 0.0
+    plan = plan_for("Concurrent", "permitted_right")
+    s = upper_obs(cfg, plan, phase_k=0, g_elapsed=5.0, q=np.zeros(12), n=n, d=d, v=np.zeros(12), ped_counts={},
+                  ped_delays={}, t_ped_elapsed=0.0, bike_q=np.zeros(8), bike_n=np.zeros(8), bike_d=np.zeros(8))
+    assert len(s) == upper_dim(cfg, plan)
+    tail = s[-15:-3]                        # the 3 preference weights come last (Departures 29)
+    assert abs(tail[2] - 0.2) < 1e-6 and abs(tail[7] - 0.2) < 1e-6 and tail.sum() - 0.4 < 1e-6
+    assert np.allclose(s[-3:], [1 / 3, 1 / 3, 1 / 3])
+    print("test_wait_priority: ok")
+
+
+def test_preference_conditioning():
+    """README Departures 29: weight sampling, r_upper split into weighted terms + fixed rest, relabelling
+    in the SAC update, starvation charges outside the shares, legacy configs unchanged."""
+    import torch
+    from hrl.upper.reward import sample_pref_weights, upper_reward, upper_reward_parts
+    from hrl.upper.sac import UpperSAC
+    from hac_config import LEGACY_DEFAULTS
+    cfg = HACConfig()
+    assert cfg.preference_conditioned and cfg.pref_relabel and cfg.upper_charges_outside
+    assert LEGACY_DEFAULTS["pref_relabel"] is False and LEGACY_DEFAULTS["upper_charges_outside"] is False
+    assert LEGACY_DEFAULTS["pref_sampling"] == "dirichlet"
+    np.random.seed(0)
+    w = sample_pref_weights(cfg, 20000)
+    assert np.allclose(w.sum(1), 1.0) and (w >= 0).all()
+    assert abs(w[:, 0].min() - 1 / 3) < 0.01 and abs(w[:, 0].max() - 0.8) < 0.01
+    split = w[:, 1] / (w[:, 1] + w[:, 2])
+    assert split.min() >= 0.2 - 1e-9 and split.max() <= 0.8 + 1e-9
+    # r_upper from its parts: charges outside at 1/3, priority in the vehicle share
+    terms = dict(veh=10.0, ped=4.0, bike=2.0, starv=6.0, prio=3.0, ped_wait=1.5, switch=0.0, corr2=0.0)
+    c, fixed = upper_reward_parts(cfg, **terms)
+    wts = (0.6, 0.3, 0.1)
+    want = -cfg.upper_reward_scale * (0.6 * 13.0 + 0.3 * 4.0 + 0.1 * 2.0 + (6.0 + 1.5) / 3)
+    assert abs(upper_reward(cfg, wts, c, fixed) - want) < 1e-9
+    legacy = HACConfig(); legacy.upper_charges_outside = False          # before 11 Dec 2026
+    c, fixed = upper_reward_parts(legacy, **terms)
+    want = -cfg.upper_reward_scale * (0.6 * (10.0 + 6.0 + 3.0) + 0.3 * (4.0 + 1.5) + 0.1 * 2.0)
+    assert abs(upper_reward(legacy, wts, c, fixed) - want) < 1e-9
+    # at equal shares both forms charge the starvation terms alike
+    eq = (1 / 3, 1 / 3, 1 / 3)
+    assert abs(upper_reward(cfg, eq, *upper_reward_parts(cfg, **terms))
+               - upper_reward(legacy, eq, *upper_reward_parts(legacy, **terms))) < 1e-9
+    # relabelling: the update rewrites the weights in s and s2 and recomputes r from the stored parts
+    sac = UpperSAC(6, 3, cfg)
+    assert sac.relabel and "c" in sac.buffer.data and "r_fixed" in sac.buffer.data
+    seen = {}
+    orig = sac.q1.forward
+    def spy(x):
+        seen.setdefault("s", x.detach().clone())
+        return orig(x)
+    sac.q1.forward = spy
+    s0 = np.array([[0.5, 0.1, 0.2, 0.9, 0.05, 0.05]] * 4, np.float32)
+    sac.buffer.add_batch(s=s0, a=[0, 1, 2, 0], r=[-1.0] * 4, s2=s0, done=[0.0] * 4, duration=[10.0] * 4,
+                         mask=np.ones((4, 3)), mask2=np.ones((4, 3)), c=np.ones((4, 3)), r_fixed=[-0.1] * 4)
+    sac.update(64)
+    got = seen["s"][:, -3:].numpy()
+    assert np.allclose(got.sum(1), 1.0) and not np.allclose(got, s0[0, -3:])
+    assert np.allclose(seen["s"][:, :3].numpy(), s0[0, :3])
+    print("test_preference_conditioning: ok")
+
+
+def test_warm_start():
+    """train.py --init-from (README Departures 29): a checkpoint without the preference weights starts a
+    preference-conditioned run; the padded upper networks give the checkpoint's outputs for any weights."""
+    import tempfile
+    import torch
+    from hrl.runner import build_agents, save_checkpoint, warm_start
+    old = HACConfig(); old.preference_conditioned = False; old.torch_threads = 1
+    new = HACConfig(); new.torch_threads = 1
+    plan, lo0, up0, wm0 = build_agents(old)
+    _, lo1, up1, wm1 = build_agents(new)
+    with tempfile.TemporaryDirectory() as d:
+        path = d + "/ck.pt"
+        save_checkpoint(path, lo0, up0, wm0, old, 7, scenario=plan.scenario.name)
+        ck = warm_start(path, lo1, up1, wm1, plan.scenario.name)
+    assert ck["upper_new_inputs"] == 3 and up1.actor[0].in_features == up0.actor[0].in_features + 3
+    s = torch.rand(32, up0.actor[0].in_features)
+    with torch.no_grad():
+        for w in ([1 / 3] * 3, [0.8, 0.1, 0.1]):
+            s1 = torch.cat([s, torch.tensor(w).repeat(32, 1)], 1)
+            assert torch.allclose(up0.actor(s), up1.actor(s1)) and torch.allclose(up0.q1(s), up1.q1(s1))
+        x = torch.rand(8, lo0.actor[0].in_features)
+        assert torch.equal(lo0.actor(x), lo1.actor(x))
+    print("test_warm_start: ok")
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

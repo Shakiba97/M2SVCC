@@ -936,13 +936,333 @@ These are implementation choices; each is a config flag or a single place in the
     1.45 stops per CAV, and 1.04 with the correction off. The user chose this option over a
     correction-size penalty, per-step red-metre pay, a time term, a lower fuel weight or a smaller
     correction range (7 Dec 2026). Off (`w_halt = 0`) for every run before 7 Dec 2026.
+26. **Gap-out: `gap_out = 3`, `gap_out_dist = 40`** (8 Dec 2026, phase9). Holding the current phase is
+    illegal (masked) when both of these hold:
+    - its green has served no one for 3 s in a row. Served means one of: a car or cyclist within 40 m
+      before the line on one of its green links; a pedestrian waiting for one of its crossings; a
+      two-stage cyclist waiting inside the junction for its second stage. Links green in every phase
+      are left out.
+    - someone is waiting at red for a link another phase serves: a car or cyclist standing
+      (v < 0.1 m/s), a pedestrian, or a junction cyclist.
+
+    The minimum green and the pedestrian hold come first. This is the actuated controller's gap-out.
+    The empty-green timer is `PhaseTracker.empty_s`, updated every step from `gap_out_state`
+    (upper/masking.py). The world-model planner applies the same rule to its predicted phase
+    sequence, from the rolled-out state at the option's end. Logged as `gap_outs`.
+
+    Why: phase8, played greedily, held phases after their users had gone.
+    - On test traffic 30000 MedPed, phase 1 stayed green with no car from 915 s until the 60 s max
+      green (965 s), while 15 cars stood at red for phase 4. Every phase was legal at each of those
+      decisions, and no pedestrian or cyclist input was non-zero.
+    - The critic ranked holding first (1.61 vs 0.83 for phase 4) although holding costs about 4
+      more reward units under r_upper. In the car-only end of the episode the stakes per decision
+      (about 0.5) are below the critic's error (TD RMS about 3) and the entropy term (α ≈ 0.62).
+    - Over the 28 test traffics, 50% of its decisions in that period held a phase serving none of
+      the waiting cars. That is 126 s per episode of cars at red under a useless green, against 48 s
+      for actuated.
+
+    Off (`gap_out = 0`) for every run before 8 Dec 2026.
+27. **Waiting-time priority in r_upper: `wait_priority = 60`, `upper_state_wait_sum = True`** (9 Dec 2026,
+    phase10). Each second, every road user before the line on a car lane adds its built-up delay T_i
+    (time loss), divided by 60, to the vehicle share, on top of the delay it gains. A standing car then
+    costs 1 + T_i/60 per second: 2 at 60 s, 3 at 120 s. Summed, that is Σ_j n_j d_j / 60 (n_j road
+    users before the line on lane j, d_j their mean delay, as in S_upper). S_upper gets each car
+    lane's n_j d_j (min(n_j d_j / 600, 5)), the quantity charged. The lookahead's predicted r_upper
+    charges the same, averaged over the option's start and end. Logged as `upper_cost_wait_prio`.
+
+    This is the MPC's `f_delay`: the GAMS objective adds `wt_init · Σγ / 50` for each car its plan
+    leaves unserved over the 35 s horizon, next to `f_throughput`'s 7, so a car that has waited 61 s
+    counts double. Time loss is used instead of SUMO's waiting time, which resets each time a queue
+    moves up or a CAV creeps forward.
+
+    Why: until the 200 s starvation charge (Departure 10), r_upper charged a second of waiting the
+    same for a fresh car and for one that had waited 150 s. Small queues lost to large ones however
+    long they had waited.
+    - On the 28 test traffics the worst left-turn red with a car waiting was 229–305 s in phase7–9,
+      against 128 s for actuated.
+    - In phase9, cars stood on the west left (link 27) 2.5 at a time on average (actuated 1.1).
+
+    The user chose this over lowering `wait_grace` or the "accumulated" charge (9 Dec 2026). Off
+    (`wait_priority = 0`, `upper_state_wait_sum = False`) for every run before 9 Dec 2026.
+
+28. **A second actuated baseline: fully actuated dual-ring control of the 8 HAC phases** (11 Dec 2026,
+    `hrl/env/baseline.py` `DualRingActuated`, `run_episode(program="dualring")`,
+    `runs/_analysis/eval_check.py dualring ...`; tests in `tests/test_baseline.py`). An evaluation
+    baseline only: training and the HAC are unchanged.
+
+    Why: the repo's actuated program (`add_actuated_(permitted_right).xml`) runs the 4 phases 0, 3, 4, 7
+    in a fixed order and never skips one. Its left phases run their 10 s minimum even when no car turns
+    left, and the walk runs with every through green (20 s minimum). On light traffic it is close to a
+    fixed 90 s cycle. A real fully actuated controller (NEMA dual-ring) serves only the movements that
+    call, and can run all 8 HAC phases.
+
+    Logic:
+    - **Rings.** The 8 HAC phases are the 8 combinations of a dual-ring controller. The ring groups
+      (NEMA phases) are read off the phases' links and checked: ring 1 = [S left, N through + W-leg
+      walk] and [E left, W through + S-leg walk]; ring 2 = [N left, S through + E-leg walk] and
+      [W left, E through + N-leg walk]. The left turns lead, and the two sides are split by a barrier.
+    - **Calls.** A group is called by:
+      - any car or cyclist in a 20 m stop-line zone of its lanes;
+      - pedestrians waiting for its crossing (push button);
+      - cyclists waiting inside the junction for the second stage of a left turn.
+
+      Uncalled groups are skipped. With no call waiting elsewhere, the controller rests in green.
+    - **Timing.**
+      - A group ends after 3 s with no moving road user (≥ 1 m/s) in its zone, or at its 45 s maximum
+        once a call waits elsewhere. A road user standing in the zone calls but does not extend.
+      - Minimum green is 5 s for a left and 10 s for a through.
+      - Pedestrian minimum: the HAC's and the MPC's G_p rule, per crossing.
+    - **Changes.**
+      - Crossing the barrier uses the HAC's own clearance: flashing don't-walk 5 s, yellow 3 s,
+        all-red 2 s.
+      - Within a side, a ring moving from its left to its through clears only that left (yellow 3 s,
+        red 2 s). The other ring's movement and its walk stay green, as in a real dual-ring
+        controller. These overlap states are not among the HAC's, so the signal is set as a state
+        string.
+      - `overlap=False` uses the HAC's full clearance for every change. It is used automatically for
+        LPI. protected_right and delayed_turn are refused: their phases are not ring combinations.
+      - `four_phase=True` (`program="dualring4"`) uses only the actuated program's 4 phases (0, 3, 4, 7):
+        both lefts of a side end together, then both throughs. The logic, detection and timings are
+        unchanged, so it isolates what the single-approach phases (1, 2, 5, 6) add. The left turns
+        still lead (the actuated program lets them lag).
+
+    Checks (11 Dec 2026), on 10 sampled traffics from LLL to HHH:
+    - every state shown has green links compatible with one HAC phase;
+    - no conflicting link turns green within 5 s of a link it conflicts with leaving green;
+    - every change is either the HAC clearance or an overlap;
+    - re-running the actuated and phase10 evaluations gave identical results.
+
+    Two parts of the design were changed after these checks:
+    - **Overlap.** With the HAC's full clearance for every change, the controller was no better than
+      the old program.
+    - **Extension by moving road users only.** At first, standing road users also extended the green.
+      Right-turners waiting for pedestrians then held greens to the maximum, and heavy traffic was
+      up to 2.5 times worse.
+
+    SUMO's own NEMA controller was tried first and not used: it has no pedestrian calls and no flashing
+    don't-walk, so its pedestrian clearance is 5 s against the 10 s of the HAC, the MPC and the
+    actuated program.
+
+    27 sampled cells × 10 traffics (`runs/_analysis/cells_compare.txt`; 3 outliers, see below):
+    against the old program, car time loss −6%, pedestrian −7%, cyclist −4%. Most of the gain is at
+    low car demand (car −19%, pedestrian −29%, cyclist −22%); at high car demand the two are about
+    equal. Caveat: in heavy pedestrian and cyclist traffic it gridlocked on 1 of 270 traffics (22
+    teleports, MHH) and reached 5–6 teleports on 2 HLH traffics; the actuated program had none. In
+    the gridlock, left-turning cars and up to 12 cyclists waiting inside the junction for their
+    second stage blocked each other, the network behaviour noted under Decisions.
+
+29. **Preference-conditioned signal policy: `preference_conditioned = True`, `pref_sampling = "range"`,
+    `pref_relabel = True`, `upper_charges_outside = True`** (11 Dec 2026, phase11). One signal policy for
+    a range of weightings. The weights (α, β, γ) are S_upper's last 3 entries. Training draws them per
+    episode; evaluation uses the config's `alpha`, `beta`, `gamma_bike`, so the trade-off between cars,
+    pedestrians and cyclists is chosen at test time without retraining. The code for this existed
+    (weights in S_upper, drawn from a Dirichlet) but no run had used it. Three changes:
+    - **Useful range.** α ~ U(1/3, 0.8) (`pref_alpha_range`). The rest is split between pedestrians (u)
+      and cyclists (1 − u), with u ~ U(0.2, 0.8) (`pref_split_range`). Equal shares are inside. A
+      Dirichlet(1, 1, 1) spends most episodes on weightings nobody would use, such as α = 0.05.
+    - **Relabelling.** Each B_upper row keeps its three weighted cost terms c and the unweighted rest
+      r_fixed (`upper/reward.py upper_reward_parts`): r = −scale (w·c) + r_fixed. Every update gives
+      each sampled row fresh weights from the same distribution, in s, s2 and r (`UpperSAC.update`).
+      Without it each episode teaches one weighting; with it every transition teaches all of them
+      (Abels et al. 2019, dynamic weights; Yang et al. 2019, envelope Q-learning). Off-policy SAC
+      allows it, since the stored actions need not come from the relabelled weighting's policy.
+    - **Safety charges outside the shares.** The car-lane and pedestrian starvation charges
+      (Departures 10, 17) are charged at the fixed weight `upper_charge_weight = 1/3` (their weight at
+      equal shares, as in phase10), not scaled by α and β, so a small share cannot switch a safety net
+      off. The waiting-time priority (Departure 27) stays in the vehicle share: it is part of the car
+      cost, as f_delay is in the MPC's Wv term.
+
+    At equal shares, r_upper is the same as phase10's. phase11 = phase10 + this, trained for 900
+    episodes instead of 600 (user, 11 Dec 2026). phase11w is the same run, started instead from
+    phase10's selected checkpoint (`train.py --init-from`, `init_from`). The lower SAC and the world
+    model load as saved. The upper networks get zero weights on the 3 new preference inputs, so the run
+    starts with phase10's policy exactly (checked: identical outputs for any weights). There are no
+    random-phase episodes, no random CAV actions while B_lower fills, and the policy predicts phases
+    from episode 0. The replay buffers and optimisers start empty: checkpoints hold only network
+    weights. Checkpoint selection and the tests use equal shares.
+    Weight sweeps (`HAC_SET=alpha=…,beta=…,gamma_bike=…`) give the trade-off curve. The MPC teacher
+    and recording refuse preference conditioning (set `preference_conditioned=False` for them), and
+    relabelling refuses a preloaded MPC buffer (those rows have no cost terms).
+
+30. **A third baseline: multimodal max-pressure on the HAC's phases** (12 Dec 2026, user;
+    `hrl/env/baseline.py` `MaxPressure`, `run_episode(program="maxpressure")`,
+    `runs/_analysis/eval_check.py maxpressure ...`; tests in `tests/test_baseline.py`). An evaluation
+    baseline only: training and the HAC are unchanged.
+
+    Why: max-pressure is the most common non-learning adaptive baseline in signal-control RL benchmarks
+    (RESCO, LibSignal) and the one RL most often fails to beat (`reports/Baselines for multimodal signal
+    CAV control.md`). Given the upper SAC's phases, decision points, constraints and weights, it is the
+    greedy, non-learned version of the upper level, so the gap between the two is what learning adds.
+    No open-source version handles pedestrians or cyclists (RESCO, LibSignal and sumoITScontrol are
+    car-only; PQ-MP and Ped-MP have no public code), and each brings its own phases and timings, so it
+    is written here, on the HAC's own machinery.
+
+    Logic:
+    - **Pressure, per movement (signal link).** At an isolated intersection the exits are sinks, so the
+      downstream term of max-pressure (Varaiya 2013) is zero. A phase's pressure is the weighted queue
+      of the movements it gives green: P_k = Σ_l G[k,l] w_l, with
+      w_l = α q_car,l + γ λ_bike q_bike,l + β λ_ped N_l.
+      - q_car,l, q_bike,l: halting cars and cyclists (v < 0.1 m/s) before the line whose next signal
+        link is l, plus the cyclists waiting inside the junction for the second stage of a left turn,
+        at their second-stage link.
+      - N_l: pedestrians waiting for the crossing whose link is l.
+      - G: the links each phase gives green (`phase_green_links`), without the cyclists' right turns,
+        which are green in every phase and so tell the phases nothing apart. The SAC's per-phase demand
+        inputs count the same way.
+      - (α, β, γ): the config's `alpha`, `beta`, `gamma_bike`, the SAC's preference weights.
+        `mp_lam_ped = mp_lam_bike = 1` counts a waiting person of each mode as the SAC's cost does
+        (delay summed per person). λ is PQ-MP's scaling of the pedestrian queue (Liu, Gayah, Levin 2024);
+        the cyclist term is our extension. No saturation-flow factor.
+      - Fixed 12 Dec ~20:00: the first version counted queues per lane with SignalPlan's lane matrices.
+        A bike lane holding the always-green right turn was then "served" by all 8 phases, so its
+        cyclists, and the junction cyclists counted with it, never changed the choice. Its results are
+        kept as `mp_*_v1` and superseded.
+    - **Decisions, as the upper SAC's.** At each option boundary (after the clearance and a 5 s green
+      window) the phase with the largest pressure among the legal ones of `PhaseTracker.mask` is chosen:
+      minimum green, the G_p pedestrian hold, the 60 s maximum green and the gap-out. A change runs
+      `plan.option_schedule` (flashing don't-walk, yellow, all-red). Ties go to the current phase, so with
+      nobody waiting it rests.
+    - **Guard** (Ped-MP style; Xu, Bika, Levin 2024). If a car lane, bike lane or served crossing has
+      someone who has waited `mp_guard` seconds or more (SUMO waiting time), the choice is restricted to
+      the legal phases serving the longest such wait. Pure queue max-pressure can leave a lone pedestrian
+      or a light movement waiting while heavier queues alternate. 0 = off. Default 120 s, chosen on the
+      broad validation set (54 cell + 15 repo traffics, as the checkpoints) by the checkpoint-selection
+      rule (at most 1 gridlocked traffic, then the best score against the old actuated program;
+      `runs/_analysis/mp_valpick.py`):
+
+      | guard | 0 | 40 s | 80 s | 120 s | 200 s |
+      |---|---|---|---|---|---|
+      | gridlocked traffics (of 69) | 13 | 0 | 2 | 1 | 2 |
+      | score vs old actuated, all | 0.781 | 0.921 | 0.886 | **0.840** | 0.821 |
+      | … 54 cell traffics | 0.769 | 0.889 | 0.850 | 0.817 | 0.806 |
+      | … 15 repo traffics | 0.826 | 1.038 | 1.015 | 0.922 | 0.872 |
+
+      (scores on the 51 traffics no controller gridlocked; 1 = same). Without a guard max-pressure
+      gridlocks. A longer guard lets light movements wait longer, which helps pedestrians and
+      cyclists here but costs cars and risks gridlock. The result is sensitive to the guard (below).
+      Ped-MP's best tolerance was 80 s.
+    - **Config.** `eval_check.py maxpressure` loads phase11w's config (`HAC_MP_RUN` to change), so the
+      gap-out, junction-cyclist counting and weights are the evaluated SAC's. Weight sweeps:
+      `HAC_SET=alpha=…,beta=…,gamma_bike=…`. CAVs are driven by SUMO, as under the other baselines.
+
+    Results (per-movement version, guard 120 s; phase11w ep_0649 as the HAC; outliers dropped for all):
+    - 30 test traffics (29: max-pressure gridlocked 30003 at ped 0.04, 11 teleports), score vs the old
+      actuated: dual-ring 0.982, max-pressure 0.993, HAC 0.804.
+    - 262 cell traffics, score vs dual-ring: old actuated 1.144, max-pressure 1.000, HAC 0.945. Against the
+      HAC, max-pressure has car time loss +23% (p95 +27%), pedestrian +2% and cyclist −1% (both not
+      significant), fuel +72% (SUMO-driven cars). 3 of its 270 traffics gridlocked (≥ 5 teleports).
+    - Guard sensitivity (diagnosis only, not used for any choice): with a 200 s guard the same code
+      scores 0.862 on the 30 test traffics, with no gridlock. The guard that the validation rule picks
+      decides whether max-pressure is about dual-ring's level or clearly better than it on heavy car
+      demand.
+    - The first, per-lane version (`mp_v1`, guard 200 s): test 0.879, cells 0.944 vs dual-ring
+      (pedestrians −13% against the HAC). With its cyclists ignored it served crossings more.
+
+31. **Two signal × vehicle combinations** (12 Dec 2026, user; `eval_check.py` switches,
+    `runs/_analysis/factorial.sh <run> <label>`; tests in `tests/test_baseline.py`). Evaluation only.
+    They separate what the signal policy and the CAV layer each contribute:
+    - **Signal agent with SUMO-driven cars** (`HAC_SUMO_CAVS=1`, `run_episode(drive_cavs=False)`). The
+      trained upper SAC times the signal; the CAVs are driven by SUMO with the human-driven cars' vType,
+      as under the baselines. This is the switch the MPC recordings used.
+    - **The old actuated program with the CAV agent** (`HAC_SIGNAL=actuated`, program `"actuated_cav"`,
+      `hrl/env/baseline.py` `SumoProgramSignal`). SUMO's own actuated program times the signal, exactly as
+      in the actuated baseline. `HACController` (`signal_source`) never sets it and follows its
+      committed plan:
+      - in a green, the green is assumed to hold for one 5 s window. The program may end it sooner
+        (gap-out); the option is then replaced as soon as the change shows;
+      - once a change starts, the CAVs get the rest of its clearance (fixed lengths) and the next green
+        of the fixed order 0 → 3 → 4 → 7, then a window of it;
+      - beyond that, the planner predicts the phase holds (`phase_prediction` "hold"). GLOSA thus gets a
+        green time only once a change has started.
+
+      This is the information the upper SAC gives its own CAVs: it commits one option ahead. The CBF
+      and the CAV states see SUMO's own state string, read before each step, so a change made during a
+      step reaches the CAVs 0.5 s late, as a SPaT message would; CAVs keep SUMO's red-light checks
+      (speed mode 31). The program's states map to HAC states by string (two clearance states differ on
+      bike links and take the nearest). The learned CAV layer was trained under the SAC's timing, so
+      this runs it outside its training conditions; that is part of what it measures.
+
+    Smoke test (phase11w ep_0649, seed 30000, 3 pedestrian levels): no red-light violations, collisions
+    or teleports. Old actuated with the CAV agent: fuel 52–55 against 89–90 with SUMO cars, delays within
+    a few seconds. Signal agent with SUMO cars: fuel 89–91, as the baselines.
+    `factorial_watch.sh` runs both on the 30 test and 270 cell traffics for phase11wr and phase11r once
+    each is selected (`factorial_<label>_test.txt`, `factorial_<label>_cells.txt`).
+    Since 12 Dec ~21:45 (user: the main baselines are actuated with push button and max-pressure) the second
+    combination runs on the push-button program (`HAC_SIGNAL=actuated_pb`, program `"actuated_pb_cav"`: the
+    push button acts each step and `SumoProgramSignal` follows the program's `next` links and counts each
+    variant as its green). Smoke test (phase11w ep_0649, seed 30000): no red-light violations, collisions or
+    teleports; fuel 50–53. Checkpoint selection (`valb_pick.py`) now scores against `act_pb` and prints the
+    score against max-pressure; the heatmaps and learning curves use these two baselines.
+
+32. **The old actuated program with a pedestrian push button** (12 Dec 2026, user; program `"actuated_pb"`,
+    `hrl/env/baseline.py` `push_button_program` / `ActuatedPushButton`, `runs/_analysis/eval_check.py
+    actuated_pb ...`, `base_test.sh act_pb actuated_pb`; test in `tests/test_baseline.py`). An evaluation
+    baseline; the original program (`"actuated"`, used in the MPC's published comparison) is unchanged.
+
+    Why: the original program shows the walk with every through green (pedestrian recall), so a green that
+    starts with nobody waiting still shows it. Measured at the start of each through green, nobody was
+    waiting at either of its crosswalks in 19% of greens at ped 0.01, 6–9% at medium and high demand, and
+    62% on the lowest-demand cell traffics.
+
+    Logic. SUMO still runs the program: same detectors, gap-out, 45 s maximum, fixed order 0 → 3 → 4 → 7
+    and clearances. Each run's copy of the program (`environment/` untouched) gets, per through green,
+    variants with some or all of its crosswalks at don't-walk (`r`; SUMO pedestrians do not step onto a red
+    crosswalk, those already on it finish):
+    - every through green starts in its no-walk variant (the all-red before it has `next` = that variant);
+    - at that moment, if pedestrians are waiting at its crosswalks (the repo's `pedestrian_demand_current`,
+      the same calls the dual-ring uses), the controller switches to the variant with the walk on exactly
+      those crosswalks. That restarts the green with the original 20 s minimum and its flashing don't-walk;
+    - with nobody waiting, the green runs without a walk, from a 10 s car minimum (the program's left-turn
+      minimum), straight to its yellow (no flashing don't-walk to show);
+    - a pedestrian who arrives after the green started waits for the next green serving their crosswalk
+      (the next cycle, by the fixed order).
+
+    A pedestrian's walk therefore starts at most 0.5 s after the green, never for nobody. Pedestrians who
+    step off late in a called walk are unchanged (all controllers have that; not addressed, user's choice).
+    The signal agent, max-pressure, dual-ring and the MPC are unchanged (user, 12 Dec 2026).
+
+33. **Validation and test sets** (13 Dec 2026, user). From the phase11wr / phase11r runs on, every
+    controller is judged on two sets of sampled traffics, drawn like the training traffics
+    (`sample_demand`, the 27 demand cells: car × pedestrian × cyclist, each low / medium / high):
+    - **Validation:** the 54 traffics of `valb.sh` (2 per cell, seeds 60000 + 100·c + j). These
+      choose the checkpoint (`valb_pick.py`: the best score against the actuated program with push
+      button, at most 1 gridlocked traffic) and the max-pressure guard (`mp_valpick.py`; on these 54
+      it is still 120 s).
+    - **Test:** the 270 traffics of `cells_model.sh` (10 per cell, seeds 50000 + 100·c + j). These
+      give the reported results and the heatmaps.
+
+    Neither set overlaps the training seeds (0–29999). No longer used: the 15 repo validation traffics
+    (seeds 40100–40104 × pedestrian rate 0.01 / 0.04 / 0.07) and the 30 repo test traffics (seeds
+    30000–30009 × the same rates). Both had the repo's fixed car and cyclist volumes, with only the
+    pedestrian rate changing. The CAV-correction-off check, which ran on the 30 repo test traffics,
+    goes with them. `VALB_REPO=1` restores the earlier 69-traffic validation set, to reproduce picks
+    made before 13 Dec. The pipeline is `runs/_analysis/run1500b.sh`, which replaced `run1500.sh`
+    after phase11wr's training.
+
+34. **Focus cells in training: `train_focus_share`, `train_focus_cells`** (13 Dec 2026, the user's
+    experiment A; default 0 = off). In light, low-pedestrian traffic, phase11wr ep_0699 loses clearly
+    to max-pressure. In the all-low cell (low cars, pedestrians and cyclists) pedestrian time loss is
+    +42% and cyclist time loss +34%. In total person-seconds it is worse by 14% at light cars and 3% at
+    medium cars.
+    - **Cause found:** the policy keeps one rhythm in every cell (about 23–24 green starts per 10 min,
+      walk-phase greens of 18–20 s). Max-pressure cycles faster when pedestrian demand is low.
+    - **Suspected causes:**
+      - light, low-pedestrian traffic is rare in training (44 of 1,500 episodes);
+      - such episodes give a weak learning signal, because few people are waiting;
+      - the training preference weights favour cars (α from 1/3 to 0.8).
+    - **Experiment A** tests the first. With `train_focus_share = 0.5`, half of the training episodes
+      are drawn per episode as sampled demand from one of the `train_focus_cells` (`"LLL,LLM,LLH"`).
+      They replace that episode's usual traffic; the other episodes are unchanged.
+    - **Runs:** 300 episodes from phase11wr ep_0699, with the usual mix as the control (`ft_ctrl`,
+      share 0) against `ft_light`. Both are then judged on the 54 validation traffics
+      (`runs/_analysis/ft_run.sh`).
 
 Episodes log the phase prediction's accuracy (`phase_pred2_acc`, `phase_pred3_acc`: the phase
 predicted for the next window and the one after it, against the phase then chosen, with
 `phase_hold*_acc` for simply holding the current phase), and `ped_pred_mae` / `ped_pred_bias` (the
 pedestrians predicted to wait at each served crossing at the next decision, against those then waiting).
 
-Items 16–25 are new fields or new defaults. A saved run config without them (every run before 5 Dec 2026; for items 23–25, before 7 Dec) loads with
+Items 16–27 and 29 are new fields or new defaults. A saved run config without them (every run before 5 Dec 2026; for items 23–25, before 7 Dec; for item 26, before 8 Dec; for item 27, before 9 Dec; for item 29, before 11 Dec) loads with
 the values that reproduce it (`hac_config.LEGACY_DEFAULTS`: all off), so old checkpoints
 evaluate as trained. A phase6 test episode replayed with the new code matched its stored results
 exactly. Partial override files (`--config`, fewer than half the fields) get the current defaults.
@@ -1000,6 +1320,20 @@ same lines as the repo's results (cyclist waiting time, time loss and queue, cyc
 and vehicle–vehicle conflicts from SUMO's SSM output), plus `HAC …` lines with the safety
 counts, the signal set-up and the cyclist rate. The bike-network MPC / actuated results are
 in `Results/Bike-Pedestrian/`.
+
+**Car–pedestrian conflicts: two counts (12 Dec 2026).** `rt_conflicts` is the repo's own count
+(`SingleIntersection.get_state_cur_intersection`, called every step as `main.py` does): a
+right-turning car inside the junction and a pedestrian on a crossing closer than 5 m with
+distance / max(1, v_car + v_ped) < 2 s, each pair once. A car standing at the crossing while
+pedestrians pass therefore counts one conflict per pedestrian walking by within about 2.6 m. In
+18 heavy-car scenario traffics, 51–58% of the repo's pairs had the car below 0.5 m/s for every
+controller (HAC, dual-ring, actuated). `rt_conflicts_moving` (stats and `train_log.csv`) applies
+the same rule but counts a pair only while the car moves at ≥ `conflict_min_car_speed` (2 m/s),
+in `HRLIntersection.count_moving_conflicts` (`environment/` is unchanged; the repo's count is
+identical with and without it, checked on a full episode). It is an evaluation metric only. The
+HAC's own baseline runs (`run_episode` with program `actuated` / `dualring`) have it; results
+from the repo's `main.py` (MPC, actuated) do not: comparing with them needs the same counter
+attached to those runs.
 
 A seed sets both the SUMO seed (pedestrian and cyclist arrivals, which are SUMO flows) and
 the route generator's `random_seed` (vehicle arrivals), as the repo's `main.py --seed` does, so

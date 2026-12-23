@@ -64,7 +64,7 @@ class Scenario:
     def sumocfg(self, program):
         """The repo's .sumocfg for a program: "hrl" (the static my_program the HAC drives),
         "cyclic" (the same file) or "actuated"."""
-        kind = "actuated" if program == "actuated" else "multi_scale"
+        kind = "actuated" if program in ("actuated", "actuated_pb") else "multi_scale"
         return os.path.join(NETWORK_DIR, f"single_intersection_{kind}_{self.name}.sumocfg")
 
     def has_program(self, program):

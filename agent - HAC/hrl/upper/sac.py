@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from ..common.nets import mlp, soft_update
 from ..common.replay import ReplayBuffer
+from .reward import sample_pref_weights
 
 
 class UpperSAC:
@@ -25,10 +26,16 @@ class UpperSAC:
         self.opt_actor = torch.optim.Adam(self.actor.parameters(), lr=cfg.lr_upper)
         self.opt_q = torch.optim.Adam(list(self.q1.parameters()) + list(self.q2.parameters()), lr=cfg.lr_upper)
         self.opt_alpha = torch.optim.Adam([self.log_alpha], lr=cfg.lr_upper)
-        self.buffer = ReplayBuffer(cfg.buffer_upper, {
-            "s": ((obs_dim,), np.float32), "a": ((), np.int64), "r": ((), np.float32),
-            "s2": ((obs_dim,), np.float32), "done": ((), np.float32), "duration": ((), np.float32),
-            "mask": ((n_actions,), np.float32), "mask2": ((n_actions,), np.float32)})
+        fields = {"s": ((obs_dim,), np.float32), "a": ((), np.int64), "r": ((), np.float32),
+                  "s2": ((obs_dim,), np.float32), "done": ((), np.float32), "duration": ((), np.float32),
+                  "mask": ((n_actions,), np.float32), "mask2": ((n_actions,), np.float32)}
+        # Preference relabelling (README Departures 29): each row also keeps its three weighted cost
+        # terms c and the unweighted rest r_fixed (upper/reward.py upper_reward_parts); the weights are
+        # S_upper's last 3 entries (upper/state.py upper_obs).
+        self.relabel = bool(cfg.preference_conditioned and cfg.pref_relabel)
+        if self.relabel:
+            fields |= {"c": ((3,), np.float32), "r_fixed": ((), np.float32)}
+        self.buffer = ReplayBuffer(cfg.buffer_upper, fields)
 
     @property
     def alpha(self):
@@ -64,6 +71,12 @@ class UpperSAC:
         used to pre-train the critic and, after an MPC warm start, while the actor is frozen."""
         b = self.buffer.sample(batch_size)
         s, a, r, s2, d, dur, m2 = b["s"], b["a"], b["r"], b["s2"], b["done"], b["duration"], b["mask2"]
+        if self.relabel:      # fresh weights for every row: in s, s2 and r (README Departures 29)
+            w = torch.as_tensor(sample_pref_weights(self.cfg, batch_size), dtype=torch.float32)
+            s, s2 = s.clone(), s2.clone()
+            s[:, -3:] = w
+            s2[:, -3:] = w
+            r = -self.cfg.upper_reward_scale * (b["c"] * w).sum(-1) + b["r_fixed"]
         disc = self.cfg.gamma_up ** (dur / self.cfg.window)
         with torch.no_grad():
             p2, logp2 = self._policy(s2, m2)

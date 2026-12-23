@@ -24,6 +24,7 @@ class Option:
     ped_int: float = 0.0
     bike_int: float = 0.0
     wait_int: float = 0.0    # starvation charge (cfg.wait_slope) integrated over the option
+    prio_int: float = 0.0    # waiting-time priority (cfg.wait_priority, README Departures 27) over the option
     ped_wait_int: float = 0.0  # pedestrian starvation charge (cfg.ped_wait_slope) integrated over the option
     corr2: float = 0.0
     targets: dict = field(default_factory=dict)

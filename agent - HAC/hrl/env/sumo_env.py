@@ -31,6 +31,15 @@ from ..common.scenario import Scenario
 from ..upper.signal_plan import GREEN, SignalPlan, char_code
 from ..world_model.rollout import TYPE_BIKE, TYPE_CAV, TYPE_HDV
 
+RIGHT_TURNS = ("WS", "SE", "EN", "NW")      # the repo's right_turning_vehs (single_intersection.py)
+
+
+def moving_conflict(dist, v_car, v_ped, min_car_speed):
+    """The repo's right-turn car-pedestrian conflict test (distance < 5 m and distance / max(1, v_car + v_ped)
+    < 2 s, SingleIntersection.get_state_cur_intersection) with the car MOVING at >= min_car_speed, so a car
+    standing at the crossing while pedestrians pass is not counted (README, evaluation metrics; 12 Dec 2026)."""
+    return dist < 5 and dist / max(1, v_car + v_ped) < 2 and v_car >= min_car_speed
+
 _SSM_PARAM = re.compile(r'\s*<param key="(?:has\.ssm\.device|device\.ssm\.[A-Za-z.-]+)"[^>]*/>')
 
 
@@ -122,6 +131,7 @@ class HRLIntersection(SingleIntersection):
         cfg.train_ssm); the conflict counts are then nan."""
         cfg = self.cfg
         self.ssm = ssm
+        self.rt_conflicts_moving = set()      # (car, pedestrian) pairs, count_moving_conflicts
         if not ssm:
             with open(self.route_file) as f:
                 routes = f.read()
@@ -155,11 +165,15 @@ class HRLIntersection(SingleIntersection):
         if cfg.ballistic:
             cmd += ["--step-method.ballistic", "true"]
         cmd += ["--time-to-teleport", str(time_to_teleport)]
-        if program == "actuated":
+        self.push_button = None
+        if program in ("actuated", "actuated_pb"):
             # The actuated tlLogic writes detector output to a file named "NULL" next to the
             # config (a tracked repo file); point it into this run's folder instead.
             with open(self.scenario.config_file("actuated", "additional-files")) as f:
                 add = f.read().replace('value="NULL"', f'value="{os.path.join(self.sim_dir, "detectors.xml")}"')
+            if program == "actuated_pb":     # README Departures 32: the program with a pedestrian push button
+                from .baseline import push_button_program
+                add, self.push_button = push_button_program(add, self.plan)
             add_path = os.path.join(self.sim_dir, "actuated.add.xml")
             with open(add_path, "w") as f:
                 f.write(add)
@@ -174,7 +188,7 @@ class HRLIntersection(SingleIntersection):
             if cfg.sumo_version and cfg.sumo_version not in version:
                 print(f"WARNING: running {version}, but sumo_version = {cfg.sumo_version} "
                       "(the version the MPC/actuated baselines must also use)")
-        if program == "actuated":
+        if program in ("actuated", "actuated_pb"):
             traci.trafficlight.setProgram(self.tls, "actuated_program")
         else:
             self.set_phase(0)
@@ -537,6 +551,34 @@ class HRLIntersection(SingleIntersection):
             super().get_average_queue_length_endtime(file)
         except ZeroDivisionError:   # no queue intervals were written
             pass
+
+    def count_moving_conflicts(self):
+        """Every step, after the repo's get_state_cur_intersection: the same car and pedestrian selection as the
+        repo's right-turn conflict count (right-turning car inside the junction, pedestrian on a crossing), each
+        (car, pedestrian) pair counted once, but only while the car moves at >= cfg.conflict_min_car_speed
+        (moving_conflict). The repo's own count (rt_conflicts) is unchanged."""
+        crossings = set().union(*[g["crossing"] for g in self.paras["network_graph"].values()])
+        peds = None
+        for car in traci.vehicle.getIDList():
+            if "bike" in car or not any(d in car for d in RIGHT_TURNS):
+                continue
+            if not traci.vehicle.getLaneID(car).startswith(":"):
+                continue
+            if peds is None:
+                peds = [p for p in traci.person.getIDList()
+                        if traci.lane.getEdgeID(traci.person.getLaneID(p)) in crossings]
+            if not peds:
+                return
+            pc, vc = traci.vehicle.getPosition(car), traci.vehicle.getSpeed(car)
+            if vc < self.cfg.conflict_min_car_speed:
+                continue
+            for p in peds:
+                if (car, p) in self.rt_conflicts_moving:
+                    continue
+                pp = traci.person.getPosition(p)
+                if moving_conflict(float(np.hypot(pc[0] - pp[0], pc[1] - pp[1])), vc, traci.person.getSpeed(p),
+                                   self.cfg.conflict_min_car_speed):
+                    self.rt_conflicts_moving.add((car, p))
 
     def conflicts(self):
         """(bike-bike, bike-vehicle, vehicle-vehicle) conflicts from this run's SSM output, counted

@@ -36,9 +36,10 @@ from .lower.reference import reference_accel
 from .lower.state import lower_obs
 from .safety.cbf import B_SPEED, BOUND_NAMES, CBFParams, can_stop, cbf_filter, h_green, red_activation
 from .upper.decision import UpperDecisionMixin
-from .upper.masking import PhaseTracker
+from .upper.masking import PhaseTracker, gap_out_state
 from .upper.option import Option
-from .upper.reward import new_delay_cost_terms, ped_wait_cost_rate, upper_cost_terms, wait_cost_rate
+from .upper.reward import (new_delay_cost_terms, ped_wait_cost_rate, sample_pref_weights, upper_cost_terms,
+                           wait_cost_rate, wait_priority_rate)
 from .upper.signal_plan import GREEN, RED, YELLOW, char_code
 from .upper.state import phase_demand
 from .world_model.planner import WorldModelPlanner
@@ -83,7 +84,7 @@ EXTRA_COUNTS = (
     # window-end targets (step 2)
     "goal_overshoot_sum", "goal_reached",
     # upper reward by term (upper/decision.py _finish_option): cost integrals and penalties
-    "upper_cost_veh", "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "upper_cost_ped_wait",
+    "upper_cost_veh", "upper_cost_ped", "upper_cost_bike", "upper_cost_wait", "upper_cost_wait_prio", "upper_cost_ped_wait",
     "upper_switch_penalty", "upper_cbf_penalty",
     # longest current pedestrian wait at a served crossing [s] (a maximum, not a sum)
     "ped_wait_max_now",
@@ -108,7 +109,7 @@ EXTRA_COUNTS = (
 
 class HACController(UpperDecisionMixin, WorldModelPlanner):
     def __init__(self, cfg, plan, lower, upper, world_model, training=True, episode=0, model_buffer=None,
-                 teacher=None, record_upper=False, drive_cavs=True):
+                 teacher=None, record_upper=False, drive_cavs=True, signal_source=None):
         self.cfg, self.plan = cfg, plan
         self.lower, self.upper, self.wm = lower, upper, world_model
         self.training, self.episode = training, episode
@@ -120,6 +121,10 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         # (record_mpc_upper.py --cav-driving sumo).
         self.teacher = teacher
         self.drive_cavs = drive_cavs
+        # signal_source: someone else times the signal (hrl/env/baseline.py SumoProgramSignal, program
+        # "actuated_cav", README Departures 31). The controller never sets it; each option is the source's
+        # committed plan (its option(), replaced when deviates()), and the CBF sees the source's state.
+        self.signal_source = signal_source
         if cfg.cav_release not in ("stop_line", "exit"):
             raise ValueError(f"cav_release must be 'stop_line' or 'exit', not {cfg.cav_release!r}")
         self.demo_rows = [] if record_upper else None
@@ -134,8 +139,8 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         self.committed = set()       # CAVs that could not stop at yellow onset (h_red inactive)
         self.held = set()            # CAVs the red barrier has held since their light was last green
         self.weights = (cfg.alpha, cfg.beta, cfg.gamma_bike)
-        if cfg.preference_conditioned and training:
-            w = np.random.dirichlet([1.0, 1.0, 1.0])
+        if cfg.preference_conditioned and training:      # README Departures 29
+            w = sample_pref_weights(cfg, 1)[0]
             self.weights = (float(w[0]), float(w[1]), float(w[2]))
         self.step_count = 0
         self.decisions = 0
@@ -145,7 +150,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             "goal_shortfall_sum", "goal_count", "masked_decisions", "gap_below_d0_new_leader",
             "gap_below_d0_same_leader", "sumo_overrides_stopline", "sumo_overrides_junction",
             "sumo_overrides_other", "nonfinite_transitions", "red_credit_sum", "red_uncredited_sum",
-            "shaping_sum", "max_green_outs", "upper_nonfinite_rows", "wm_nonfinite_targets",
+            "shaping_sum", "max_green_outs", "gap_outs", "upper_nonfinite_rows", "wm_nonfinite_targets",
             # longest current waiting time seen on a car lane before the line [s] (a maximum, not a sum)
             "veh_wait_max") + CBF_COUNTS
             + EXTRA_COUNTS}
@@ -153,6 +158,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         self._last_cost = (0.0, 0.0, 0.0)
         self._last_wait = 0.0
         self._last_ped_wait = 0.0
+        self._last_prio = 0.0
         self._lane_wait = np.zeros(len(plan.lane_ids))   # each car lane's longest current wait [s]
         self._ped_wait = {}          # each crossing's longest current pedestrian wait [s]
         self._ped_forecast = None    # pedestrian arrivals per crossing and coming 5 s step (cfg.wm_ped_forecast)
@@ -240,19 +246,22 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         s["lower_act_ms_max"] = max(s["lower_act_ms_max"], ms)
         s["lower_act_count"] += 1
 
-    def _add_upper_cost(self, opt, cost, wait=0.0, ped_wait=0.0):
-        """Add one step of the per-second upper cost terms (veh, ped, bike) and of the car-lane and
-        pedestrian starvation charges (upper/reward.py wait_cost_rate, ped_wait_cost_rate) to option opt."""
+    def _add_upper_cost(self, opt, cost, wait=0.0, ped_wait=0.0, prio=0.0):
+        """Add one step of the per-second upper cost terms (veh, ped, bike), of the car-lane and
+        pedestrian starvation charges (upper/reward.py wait_cost_rate, ped_wait_cost_rate) and of the
+        waiting-time priority (wait_priority_rate) to option opt."""
         veh, ped, bike = cost
         self._last_cost = (veh, ped, bike)
         self._last_wait = wait
         self._last_ped_wait = ped_wait
+        self._last_prio = prio
         dt = self.cfg.dt
         opt.veh_int += veh * dt
         opt.ped_int += ped * dt
         opt.bike_int += bike * dt
         opt.wait_int += wait * dt
         opt.ped_wait_int += ped_wait * dt
+        opt.prio_int += prio * dt
 
     def _zone(self, obs):
         """Indices of RL-controlled CAVs: within control_range before the line, and with
@@ -278,6 +287,8 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         wait_rate, wait_max, self._lane_wait = wait_cost_rate(cfg, obs["lane"], obs["x"], obs["wait"],
                                                               len(self.plan.lane_ids))
         self.stats["veh_wait_max"] = max(self.stats["veh_wait_max"], wait_max)
+        prio_rate = wait_priority_rate(cfg, n_lane, d_lane)     # README Departures 27, in the vehicle share
+        self.stats["upper_cost_wait_prio"] += prio_rate * dt
         ped_wait_rate, ped_wait_now = ped_wait_cost_rate(cfg, self._ped_wait, self.plan.served_crossings)
         if cfg.ped_wait_slope <= 0:            # README Departures 17: off
             ped_wait_rate = 0.0
@@ -370,10 +381,12 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         if cfg.upper_delay_charge == "new" and self.option is not None:
             lane_rate, bike_rate = env.new_delay_rates(obs)
             self._add_upper_cost(self.option, new_delay_cost_terms(
-                lane_rate, [ped_gained[c] for c in self.plan.crossing_ids], bike_rate), wait_rate, ped_wait_rate)
+                lane_rate, [ped_gained[c] for c in self.plan.crossing_ids], bike_rate), wait_rate, ped_wait_rate,
+                prio_rate)
 
         # (2) option boundary: window-end targets, upper transition, new decision
-        if self.option is None or self.option.done:
+        if (self.option is None or self.option.done
+                or (self.signal_source is not None and self.signal_source.deviates())):
             if self.option is not None:
                 for vid, s_ref in self.option.targets.items():
                     if vid in self.pending:
@@ -398,19 +411,33 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                                     ped_wait=self._ped_wait, extra_bikes=env.junction_cyclist_links())
             s_up = self._upper_state(self.tracker, q, n_lane, d_lane, vlane, ped_counts, ped_delays, bq, bn, bd,
                                      lane_wait=self._lane_wait, ped_wait=self._ped_wait, phase_dem=pdem)
+            self.tracker.gap_block = False
+            if cfg.gap_out > 0 and self.tracker.started and self.tracker.empty_s >= cfg.gap_out:   # Departures 26
+                before = obs["x"] < 0
+                _, waiting = gap_out_state(cfg, self.plan, self.tracker.k, link=obs["link"][before],
+                                           dist=-obs["x"][before], v=obs["v"][before], ped_counts=ped_counts,
+                                           extra_bikes=env.junction_cyclist_links())
+                self.tracker.gap_block = waiting
             mask = self.tracker.mask()
             if self.tracker.maxed_out and mask[self.tracker.k] == 0:    # cfg.max_green forces a change
                 self.stats["max_green_outs"] += 1
+            elif self.tracker.gap_block and not self.tracker.forced_hold:
+                self.stats["gap_outs"] += 1
             self._finish_option(s_up, mask, done=False)
             # Decision time: what a deployed controller computes per decision (phase choice and the
             # world-model targets), without the transition storage and SAC updates above.
             t_dec = time.perf_counter()
-            k = self._select_phase(s_up, mask, obs, ped_counts, ped_delays)
+            if self.signal_source is None:
+                k = self._select_phase(s_up, mask, obs, ped_counts, ped_delays)
+            else:                    # README Departures 31: the source's committed plan
+                k, ext_sched, ext_clear = self.signal_source.option(self.n_window)
+                self._choice = (-1, "external")
             self._score_phase_prediction(k, ped_counts)
             src = self._choice[1]
             if src != "forced":      # forced choices are masked_decisions; a teacher adds its own sources
                 self.stats[f"decisions_{src}"] = self.stats.get(f"decisions_{src}", 0) + 1
-            sched, n_clear = self.plan.option_schedule(self.tracker.k, k, self.n_window)
+            sched, n_clear = (self.plan.option_schedule(self.tracker.k, k, self.n_window) if self.signal_source is None
+                              else (ext_sched, ext_clear))
             if n_clear:
                 self.stats["phase_changes"] += 1
             self.option = Option(k=k, schedule=sched, n_clear=n_clear, s_upper=s_up, mask=mask,
@@ -430,9 +457,12 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         # Apply this step's signal before anything reacts to it, and use the state in force
         # during the coming step for the CBF, the gating m_t, the violation check and B_model.
         idx = opt.schedule[opt.ptr]
-        env.set_phase(idx)
-        env.bike_lane_change_control(idx)
-        state_now = self.plan.all_states[idx]
+        if self.signal_source is None:
+            env.set_phase(idx)
+            env.bike_lane_change_control(idx)
+            state_now = self.plan.all_states[idx]
+        else:                        # the source's own state (SUMO's program), as last set
+            state_now = self.signal_source.state()
         obs["code"] = np.array([char_code(state_now[lk]) if lk >= 0 else GREEN for lk in obs["link"]], np.int64)
         obs["state_string"] = state_now
 
@@ -520,7 +550,9 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         prev_pending, self.pending = self.pending, {}
         if n:
             t_act = time.perf_counter()
-            warmup = self.training and self.lower.buffer.size < cfg.lower_warmup_transitions
+            # random CAV actions while B_lower fills, unless the run starts from a trained policy (init_from)
+            warmup = (self.training and not cfg.init_from
+                      and self.lower.buffer.size < cfg.lower_warmup_transitions)
             if warmup:
                 a_pol = self.lower.random_action(n)
             else:
@@ -563,6 +595,12 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         if opt.ptr == opt.n_clear:
             self.tracker.begin_green(opt.k, ped_counts)
         self.tracker.advance(dt, opt.ptr >= opt.n_clear)
+        if cfg.gap_out > 0 and opt.ptr >= opt.n_clear:     # empty-green timer (README Departures 26)
+            before = obs["x"] < 0
+            served, _ = gap_out_state(cfg, self.plan, opt.k, link=obs["link"][before], dist=-obs["x"][before],
+                                      v=obs["v"][before], ped_counts=ped_counts,
+                                      extra_bikes=env.junction_cyclist_links())
+            self.tracker.note_service(dt, served)
         opt.ptr += 1
 
         # (7) upper cost accumulated over the option: all the delay built up so far, charged
@@ -571,7 +609,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             crossings = self.plan.crossing_ids
             self._add_upper_cost(opt, upper_cost_terms(n_lane, d_lane, [ped_counts[c] for c in crossings],
                                                        [ped_delays[c] for c in crossings], bn, bd), wait_rate,
-                                 ped_wait_rate)
+                                 ped_wait_rate, prio_rate)
 
         # (8) B_model frame
         if self.model_buffer is not None:

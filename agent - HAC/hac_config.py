@@ -130,6 +130,23 @@ class HACConfig:
     # unchanged (a re-run without it matched the pilot exactly). Evaluation, Stage 0 and the MPC
     # recording keep it, so their conflict counts stay comparable with the MPC and actuated runs.
     train_ssm: bool = False
+    # Evaluation metric only (12 Dec 2026, user): rt_conflicts_moving = the repo's right-turn car-pedestrian
+    # conflict rule, counted only while the car moves at >= this speed [m/s], so a car standing at the crossing
+    # while pedestrians pass (the repo counts one conflict per passing pedestrian) is left out. rt_conflicts
+    # stays the repo's own count. Changes no control or training.
+    conflict_min_car_speed: float = 2.0
+    # Max-pressure evaluation baseline (README Departures 30, program "maxpressure", hrl/env/baseline.py
+    # MaxPressure); no effect on training or the HAC. mp_guard: Ped-MP-style maximum-wait guard [s] (a
+    # movement (signal link) or crossing whose longest current wait reaches it restricts the choice to the phases
+    # serving it; 0 = off). 120 s, chosen on the broad validation set (54 cell + 15 repo traffics) by the checkpoint
+    # rule (<= 1 gridlock, best score vs the old actuated; runs/_analysis/mp_valpick.py, 12 Dec 2026, per-movement
+    # version): 0 / 40 / 80 / 120 / 200 s gave 13 / 0 / 2 / 1 / 2 gridlocks of 69 and scores 0.781 / 0.921 / 0.886 /
+    # 0.840 / 0.821. Ped-MP's best tolerance was 80 s. mp_lam_ped / mp_lam_bike:
+    # PQ-MP's lambda scaling of a waiting pedestrian / cyclist against a queued car, on top of beta / gamma_bike
+    # (1 = per person, as the upper SAC's cost).
+    mp_guard: float = 120.0
+    mp_lam_ped: float = 1.0
+    mp_lam_bike: float = 1.0
     # Training traffic mix (README Departures 13): every train_repo_every-th training episode
     # (episode % n == n - 1) uses the repo's own generator (configs/set_parameters.py, volume_type;
     # asymmetric: W and S carry twice E and N) with low_volume_veh / high_volume_veh scaled by a factor
@@ -158,6 +175,12 @@ class HACConfig:
     train_skew_quiet: tuple = (0.1, 0.25)
     train_skew_two: float = 0.5
     train_skew_two_scale: float = 0.8
+    # Focus cells (13 Dec 2026, the user's experiment A): a share train_focus_share of the training episodes,
+    # drawn per episode, is sampled demand from one of the cells in train_focus_cells (comma-separated car /
+    # pedestrian / cyclist levels, e.g. "LLL,LLM,LLH" = light cars and low pedestrian demand), in place of that
+    # episode's usual traffic (its stratified cell or a skewed-mix episode). 0 = off (every run before 13 Dec).
+    train_focus_share: float = 0.0
+    train_focus_cells: str = ""
     torch_threads: int = 8
     device: str = "cpu"
 
@@ -172,6 +195,18 @@ class HACConfig:
     # (upper/masking.py; README Departures). The repo's actuated program allows 45 s (maxDur)
     # plus a 5 s extension. 0 = no cap.
     max_green: float = 60.0
+    # Gap-out (README Departures 26, 8 Dec 2026), like the actuated controller's: holding the current
+    # phase is illegal once its green has served no one for gap_out s in a row while someone waits at
+    # red for a link another phase serves (upper/masking.py). "Served": a car or cyclist within
+    # gap_out_dist m before the line on one of the phase's green links (links green in every phase
+    # left out), a pedestrian waiting for one of its crossings, or a two-stage cyclist waiting inside
+    # the junction for its second stage. "Waits": the same at a red link, standing (v < 0.1 m/s).
+    # The minimum green and the pedestrian hold still come first. 0 = off. In phase8 (8 Dec, test
+    # traffic 30000 MedPed) the greedy policy held an emptied phase 1 from 915 s to the 60 s max green
+    # with 15 cars standing at red for phase 4; over the 28 test traffics 50% of its decisions in the
+    # car-only end of the episode held a phase serving none of the waiting cars.
+    gap_out: float = 3.0
+    gap_out_dist: float = 40.0
     ped_speed: float = 1.0                   # S_p in G_p (repo value) [m/s]
 
     # ------------------------------------------------------- vehicle limits (Sec. 5)
@@ -337,6 +372,16 @@ class HACConfig:
     # nearing wait_grace; the lane's mean delay d_j hides one long wait among fresh arrivals.
     # False = the S_upper of before 2 Dec 2026 (the MPC warm-start recordings made then).
     upper_state_lane_wait: bool = True
+    # Waiting-time priority (README Departures 27, 9 Dec 2026), the MPC's f_delay: every road user
+    # before the line on a car lane adds its built-up delay T_i (obs["delay"], time loss) / wait_priority
+    # per second to the vehicle share, on top of its delay, so a standing car costs 1 + T_i / 60 per
+    # second (2 at 60 s, 3 at 120 s). The GAMS objective adds wt_init * sum(gamma) / 50 per car left
+    # unserved over its 35 s horizon next to f_throughput's 7: a car waited 61 s counts double there.
+    # Time loss rather than SUMO's waiting time, which resets when a queue moves up (or a CAV creeps).
+    # Summed per lane it is n_j d_j, from SUMOEnv.lane_stats. 0 = off.
+    wait_priority: float = 60.0
+    # Each car lane's n_j d_j (the built-up delay the priority charges) in S_upper, min(n_j d_j / 600, 5).
+    upper_state_wait_sum: bool = True
     # Pedestrian starvation charge (README Departures 17), the car lanes' charge for the crossings:
     # per served crossing m, the longest current wait W_m of the pedestrians waiting for it (SUMO
     # getWaitingTime) costs min(ped_wait_slope * max(0, W_m - ped_wait_grace), ped_wait_cap)
@@ -354,7 +399,32 @@ class HACConfig:
     # upper_state_lane_wait for the car lanes: the policy sees what the charge depends on (the mean
     # wait D_m hides one long wait among fresh arrivals). False = the S_upper of before 5 Dec 2026.
     upper_state_ped_wait: bool = True
-    preference_conditioned: bool = False     # append (alpha, beta, gamma) to S_upper and sample them per episode
+    # Preference conditioning (README Departures 29, 11 Dec 2026): (alpha, beta, gamma) are appended to
+    # S_upper (its last 3 entries) and drawn per training episode; at evaluation the config's alpha,
+    # beta, gamma_bike are used, so one policy serves every weighting in the range.
+    preference_conditioned: bool = True
+    # pref_sampling "range": alpha ~ U(pref_alpha_range), the rest split between pedestrians (u) and
+    # cyclists (1 - u), u ~ U(pref_split_range); (1/3, 1/3, 1/3) is inside. "dirichlet": Dirichlet(1, 1, 1)
+    # over the whole triangle (the only option before 11 Dec 2026).
+    pref_sampling: str = "range"
+    pref_alpha_range: tuple = (1 / 3, 0.8)
+    pref_split_range: tuple = (0.2, 0.8)
+    # pref_relabel: each B_upper row keeps its three weighted cost terms (and the unweighted rest), and
+    # every update gives each sampled row fresh weights from the same distribution (in s, s2 and r), so
+    # every transition teaches every weighting (Abels et al. 2019; Yang et al. 2019).
+    pref_relabel: bool = True
+    # upper_charges_outside: the car-lane and pedestrian starvation charges (wait_slope, ped_wait_slope)
+    # are charged at the fixed weight upper_charge_weight instead of inside the alpha and beta shares,
+    # so a small share cannot switch off a safety net; 1/3 = their weight at equal shares (phase10).
+    # The waiting-time priority (wait_priority) stays in the vehicle share: it is part of the car cost.
+    upper_charges_outside: bool = True
+    upper_charge_weight: float = 1 / 3
+    # init_from (train.py --init-from, 11 Dec 2026): a checkpoint whose networks start this run (README
+    # Departures 29). The lower SAC and the world model load as saved; the upper networks too, with zero
+    # weights on S_upper inputs the checkpoint did not have (the preference weights, appended last), so the
+    # run starts with the checkpoint's policy. No random-phase episodes, no random CAV actions while
+    # B_lower fills, and the phase prediction uses the policy from the first episode. "" = from scratch.
+    init_from: str = ""
     # Lower (Guo et al. 2021 units: metres)
     w_f: float = 4.5                         # ICE fuel weight (Guo et al.)
     w_e: float = 0.15                        # EV energy weight, TUNE
@@ -477,7 +547,9 @@ class HACConfig:
 LEGACY_DEFAULTS = {"ped_demand_end": 0.0, "ped_wait_slope": 0.0, "upper_state_ped_wait": False,
                    "wm_leader_type": False, "wm_bike_residual_shared_only": False, "wm_ped_forecast": False,
                    "upper_freeze_after": 0, "ref_restart_gap": 0.0, "bike_demand_end": 0.0,
-                   "count_junction_cyclists": False, "upper_state_phase_demand": False, "w_halt": 0.0}
+                   "count_junction_cyclists": False, "upper_state_phase_demand": False, "w_halt": 0.0,
+                   "gap_out": 0.0, "wait_priority": 0.0, "upper_state_wait_sum": False,
+                   "pref_sampling": "dirichlet", "pref_relabel": False, "upper_charges_outside": False}
 
 
 def load_config(json_path=None, set_args=()):

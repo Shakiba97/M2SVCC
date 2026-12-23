@@ -97,7 +97,20 @@ def episode_traffic(cfg, use, ep):
     asymmetric traffic, its vehicle volumes scaled
     by a factor drawn from cfg.train_repo_veh_scale, rotated by 0-3 approaches when
     cfg.train_repo_rotate: rotation 0 is the repo generator itself (demand None, veh_scale), the others
-    demand.repo_like_demand (README Departures 13)."""
+    demand.repo_like_demand (README Departures 13). With cfg.train_focus_share > 0, that share of the
+    training episodes (drawn per episode) is sampled demand from a cfg.train_focus_cells cell instead
+    (README Departures 34)."""
+    if use == "train" and cfg.train_focus_share > 0 and cfg.demand_source == "sampled":
+        import numpy as np
+        cells = [c.strip() for c in cfg.train_focus_cells.split(",") if c.strip()]
+        if not cells or any(len(c) != 3 or set(c) - set("LMH") for c in cells):
+            raise ValueError(f"train_focus_cells = {cfg.train_focus_cells!r}: give cells like 'LLL,LLM'")
+        rng = np.random.default_rng((cfg.base_seed, SEED_BASE[use], ep, 17))
+        if rng.uniform() < cfg.train_focus_share:
+            from .env.demand import sample_demand
+            cell = tuple("LMH".index(x) for x in cells[int(rng.integers(len(cells)))])
+            d = sample_demand(cfg, np.random.default_rng(episode_seed(cfg, use, ep)), cell)
+            return d.info["ped_gamma"], d.info["bike_gamma"], d, None
     n = cfg.train_repo_every
     if use == "train" and n > 0 and ep % n == n - 1 and cfg.demand_source == "sampled":
         import numpy as np
@@ -164,8 +177,17 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
                 bike_gamma=None, demand=None, drive_cavs=True, time_to_teleport=None, ssm=True, veh_scale=None):
     """demand: a hrl/env/demand.py Demand replacing the repo generator's traffic (ped_gamma and
     bike_gamma then only label the results file; pass the demand's repo-equivalent rates).
-    program: "hrl" (the HAC), "actuated" (the repo's actuated program, Concurrent only) or
-    "cyclic" (the fixed-time Stage 0 baseline, hrl/env/baseline.py).
+    program: "hrl" (the HAC), "actuated" (the repo's actuated program, Concurrent only),
+    "cyclic" (the fixed-time Stage 0 baseline, hrl/env/baseline.py) or "dualring" (the fully
+    actuated dual-ring baseline on the HAC's 8 phases, hrl/env/baseline.py; Concurrent only) or
+    "dualring4" (the same on the actuated program's 4 phases 0, 3, 4, 7) or "maxpressure" (multimodal
+    max-pressure on the HAC's phases with the upper SAC's decision points and constraints,
+    hrl/env/baseline.py MaxPressure; README Departures 30) or "actuated_cav" (the repo's actuated program,
+    timed by SUMO, with the HAC's CAV layer following its committed plan: hrl/env/baseline.py
+    SumoProgramSignal, README Departures 31; needs lower and world_model; "actuated_pb_cav": the same on the
+    push-button program, README Departures 32) or "actuated_pb" (the repo's actuated
+    program with a pedestrian push button, hrl/env/baseline.py push_button_program / ActuatedPushButton, README
+    Departures 32).
     teacher_factory(paras, env), called once SUMO runs, returns an upper-level teacher that
     picks the phases (record_mpc_upper.py). record_upper returns the upper transitions in
     stats["upper_rows"]. drive_cavs False leaves the CAVs to SUMO's car following, like the
@@ -173,17 +195,25 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
     cfg.time_to_teleport; train.py passes cfg.train_time_to_teleport. ssm False runs without SUMO's
     SSM conflict device (train.py passes cfg.train_ssm). veh_scale: the repo generator's vehicle
     volumes scaled (episode_traffic); its episodes log demand_cell "repo"."""
-    from .env.baseline import CyclicBaseline
+    from .env.baseline import ActuatedPushButton, CyclicBaseline, DualRingActuated, MaxPressure, SumoProgramSignal
     paras = make_paras(cfg, seed, ped_gamma, bike_gamma, veh_scale=veh_scale)
     env = HRLIntersection(paras, cfg, run_dir, label, demand=demand)
-    env.start(program, time_to_teleport=time_to_teleport, ssm=ssm)
+    env.start({"actuated_cav": "actuated", "actuated_pb_cav": "actuated_pb"}.get(program, program),
+              time_to_teleport=time_to_teleport, ssm=ssm)
     ctrl = teacher = None
-    baseline = CyclicBaseline(env.plan, cfg.dt) if program == "cyclic" else None
-    if program == "hrl":
+    baseline = (CyclicBaseline(env.plan, cfg.dt) if program == "cyclic" else
+                DualRingActuated(env.plan, cfg) if program == "dualring" else
+                DualRingActuated(env.plan, cfg, four_phase=True) if program == "dualring4" else
+                MaxPressure(env.plan, cfg) if program == "maxpressure" else
+                ActuatedPushButton(env.plan, env.push_button) if program in ("actuated_pb", "actuated_pb_cav") else None)
+    if program in ("hrl", "actuated_cav", "actuated_pb_cav"):
         teacher = teacher_factory(paras, env) if teacher_factory is not None else None
         ctrl = HACController(cfg, env.plan, lower, upper, world_model, training=training, episode=episode,
                              model_buffer=model_buffer, teacher=teacher, record_upper=record_upper,
-                             drive_cavs=drive_cavs)
+                             drive_cavs=drive_cavs,
+                             signal_source=(SumoProgramSignal(env.plan, cfg) if program == "actuated_cav" else
+                                            SumoProgramSignal(env.plan, cfg, add_file=os.path.join(env.sim_dir, "actuated.add.xml"),
+                                                              pb_info=env.push_button) if program == "actuated_pb_cav" else None))
     if model_buffer is not None:
         model_buffer.start_episode()
     max_steps = int((cfg.simulation_duration + max_extra_seconds) / cfg.dt)
@@ -191,11 +221,14 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
     try:
         while env.is_active() and step < max_steps:
             network_state = env.get_state_cur_intersection(step)
+            env.count_moving_conflicts()      # rt_conflicts_moving (evaluation metric; the repo's count is unchanged)
             if ctrl is not None:
+                if baseline is not None:          # the push button under the CAV layer ("actuated_pb_cav")
+                    baseline.apply(env, network_state)
                 ctrl.step(env, network_state)
             else:
                 if baseline is not None:
-                    baseline.apply(env)
+                    baseline.apply(env, network_state)
                 if model_buffer is not None:
                     obs = env.observe()
                     model_buffer.add_frame(obs["ids"], obs["lane"], obs["x"], obs["v"], obs["L"],
@@ -206,6 +239,10 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
             step += 1
         stats = ctrl.finish(env) if ctrl is not None else {"collisions": env.stats["collisions"],
                                                            "teleports": env.stats["teleports"]}
+        if baseline is not None and hasattr(baseline, "summary"):
+            stats.update(baseline.summary())
+        if ctrl is not None and ctrl.signal_source is not None:
+            stats.update(ctrl.signal_source.summary())
     finally:
         env.close()
         if teacher is not None:
@@ -236,7 +273,8 @@ def run_episode(cfg, run_dir, label, seed, ped_gamma, *, lower=None, upper=None,
         "veh_waiting_time": env.waiting_time_avg, "veh_time_loss": env.lost_time_avg,
         "ped_time_loss": env.lost_time_avg_ped, "bike_time_loss": env.lost_time_avg_bike,
         "bike_waiting_time": env.waiting_time_avg_bike, "queue_m": env.queue_avg, "bike_queue_m": env.queue_avg_bike,
-        "rt_conflicts": env.right_turn_conflicts_measure(), "bike_veh_conflicts": env.bike_veh_conflicts,
+        "rt_conflicts": env.right_turn_conflicts_measure(), "rt_conflicts_moving": len(env.rt_conflicts_moving),
+        "bike_veh_conflicts": env.bike_veh_conflicts,
         "veh_veh_conflicts": env.veh_veh_conflicts,
         "fuel_cav_mg": env.fuel_total_cav_external_model / max(len(paras["veh_id_with_ev"]["cav_ice"]), 1),
         # per vehicle, as the results file's lines (write_results)
@@ -330,6 +368,39 @@ def save_checkpoint(path, lower, upper, world_model, cfg, episode, scenario=None
     import torch
     torch.save({"lower": lower.state_dict(), "upper": upper.state_dict(), "world_model": world_model.state_dict(),
                 "config": cfg.to_dict(), "episode": episode, "scenario": scenario}, path)
+
+
+def warm_start(path, lower, upper, world_model, scenario):
+    """Start a new run from a trained checkpoint (cfg.init_from, README Departures 29): the lower SAC and the
+    world model as saved; the upper networks with zero weights on the S_upper inputs the checkpoint did not
+    have, which must be the last ones (the preference weights), so the run starts with the checkpoint's
+    policy whatever those inputs hold. Optimisers and replay buffers start fresh. Returns the checkpoint."""
+    import torch
+    ck = torch.load(path, weights_only=False)
+    if ck.get("scenario") != scenario:
+        raise SystemExit(f"{path} was trained with signal set-up {ck.get('scenario')}, not {scenario}")
+    load_checkpoint(path, lower=lower, world_model=world_model, scenario=scenario)
+    old, extra = ck["upper"], 0
+    for net in ("actor", "q1", "q2", "q1_t", "q2_t"):
+        module = getattr(upper, net)
+        sd = module.state_dict()
+        for k, v in old[net].items():
+            if v.shape == sd[k].shape:
+                sd[k] = v.clone()
+            elif k == "0.weight" and v.shape[0] == sd[k].shape[0] and v.shape[1] < sd[k].shape[1]:
+                extra = sd[k].shape[1] - v.shape[1]
+                w = torch.zeros_like(sd[k])
+                w[:, :v.shape[1]] = v
+                sd[k] = w
+            else:
+                raise SystemExit(f"{path}: upper {net}.{k} has shape {tuple(v.shape)}, this run {tuple(sd[k].shape)}")
+        module.load_state_dict(sd)
+    with torch.no_grad():
+        upper.log_alpha.copy_(old["log_alpha"])
+    if extra and not (upper.relabel or extra == 3):
+        raise SystemExit(f"{path}: S_upper has {extra} more inputs than the checkpoint's, not the 3 preference weights")
+    ck["upper_new_inputs"] = extra
+    return ck
 
 
 def load_checkpoint(path, lower=None, upper=None, world_model=None, scenario=None):

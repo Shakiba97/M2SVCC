@@ -31,6 +31,15 @@ def new_delay_cost_terms(lane_rate, ped_rate, bike_rate=None):
     return veh, ped, bike
 
 
+def wait_priority_rate(cfg, n, d):
+    """Waiting-time priority per second right now (README Departures 27, the MPC's f_delay): the
+    built-up delay of the road users before the line on the car lanes, sum_j n_j d_j (SUMOEnv.lane_stats:
+    n_j road users, d_j their mean delay), divided by cfg.wait_priority. 0 when off."""
+    if cfg.wait_priority <= 0:
+        return 0.0
+    return float(np.sum(np.asarray(n, float) * np.asarray(d, float))) / cfg.wait_priority
+
+
 def wait_cost_rate(cfg, lane, x, wait, n_car_lanes):
     """Starvation charge per second right now (README Departures 10), the longest current wait,
     and per car lane j the longest current wait w_j of its road users before the line within
@@ -70,3 +79,37 @@ def upper_cost_terms(lane_n, lane_d, ped_n, ped_d, bike_n=None, bike_d=None):
     ped = float(np.sum(np.asarray(ped_n) * np.asarray(ped_d)))
     bike = float(np.sum(np.asarray(bike_n) * np.asarray(bike_d))) if bike_n is not None else 0.0
     return veh, ped, bike
+
+
+def sample_pref_weights(cfg, n, rng=np.random):
+    """n draws of (alpha, beta, gamma) for preference conditioning (README Departures 29), shape (n, 3).
+    cfg.pref_sampling "range": alpha ~ U(pref_alpha_range), beta = (1 - alpha) u, gamma = (1 - alpha)(1 - u),
+    u ~ U(pref_split_range); "dirichlet": Dirichlet(1, 1, 1). NumPy's global generator (agent_seed)."""
+    if cfg.pref_sampling == "dirichlet":
+        return rng.dirichlet([1.0, 1.0, 1.0], size=n)
+    if cfg.pref_sampling != "range":
+        raise ValueError(f"pref_sampling = {cfg.pref_sampling!r}: use 'range' or 'dirichlet'")
+    a = rng.uniform(*cfg.pref_alpha_range, size=n)
+    u = rng.uniform(*cfg.pref_split_range, size=n)
+    return np.stack([a, (1.0 - a) * u, (1.0 - a) * (1.0 - u)], axis=1)
+
+
+def upper_reward_parts(cfg, *, veh, ped, bike, starv, prio, ped_wait, switch, corr2):
+    """r_upper split for preference conditioning: (c, r_fixed) with r = -upper_reward_scale (w . c) + r_fixed
+    (upper_reward). c = the three weighted cost terms (vehicles, pedestrians, cyclists); r_fixed = what
+    no share scales: the switch cost, the CBF penalty and, with cfg.upper_charges_outside, the car-lane
+    (starv) and pedestrian (ped_wait) starvation charges at cfg.upper_charge_weight. Without it the
+    charges sit in the alpha and beta shares (before 11 Dec 2026). prio (the waiting-time priority) is
+    always in the vehicle share."""
+    scale = cfg.upper_reward_scale
+    if cfg.upper_charges_outside:
+        c = np.array([veh + prio, ped, bike], float)
+        fixed = -scale * (cfg.upper_charge_weight * (starv + ped_wait) + switch)
+    else:
+        c = np.array([veh + starv + prio, ped + ped_wait, bike], float)
+        fixed = -scale * switch
+    return c, float(fixed - cfg.lambda_cbf * corr2)
+
+
+def upper_reward(cfg, weights, c, r_fixed):
+    return float(-cfg.upper_reward_scale * float(np.dot(np.asarray(weights, float), c)) + r_fixed)

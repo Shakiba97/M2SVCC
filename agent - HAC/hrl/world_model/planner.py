@@ -15,6 +15,8 @@ import numpy as np
 import torch
 
 from ..upper.signal_plan import GREEN
+from ..upper.masking import gap_out_state
+from ..upper.reward import upper_reward, upper_reward_parts
 from ..upper.state import phase_demand
 from .rollout import BIG, TYPE_BIKE, TYPE_CAV, TYPE_HDV, LaneState
 from .yields import yield_points
@@ -23,7 +25,9 @@ from .yields import yield_points
 class WorldModelPlanner:
     @property
     def phase_prediction(self):
-        if self.cfg.phase_prediction == "policy" and (not self.training or
+        if getattr(self, "signal_source", None) is not None:
+            return "hold"        # another controller's signal (README Departures 31): only its committed plan is known
+        if self.cfg.phase_prediction == "policy" and (not self.training or bool(self.cfg.init_from) or
                                                       self.episode >= self.cfg.phase_prediction_warmup_episodes):
             return "policy"
         return "hold"
@@ -107,6 +111,18 @@ class WorldModelPlanner:
         return self._upper_state(tracker, q[:J].numpy(), n[:J].numpy(), d[:J].numpy(), v.numpy(), ped_counts,
                                  ped_delays, q[J:].numpy(), n[J:].numpy(), d[J:].numpy(), lane_wait=lane_wait,
                                  ped_wait=ped_wait, phase_dem=pdem)
+
+    def _set_gap_block(self, tracker, st, links, ped_counts):
+        """Gap-out (cfg.gap_out, README Departures 26) of a predicted tracker from a rolled-out state:
+        no one served by its phase and someone waiting at red at that moment (the controller also asks
+        for gap_out s of empty green; the prediction has only the option-end state)."""
+        tracker.gap_block = False
+        if self.cfg.gap_out > 0 and links is not None:
+            before = (st.valid & (st.x < 0)).numpy()
+            lk = np.asarray(links)
+            served, waiting = gap_out_state(self.cfg, self.plan, tracker.k, link=lk[before],
+                                            dist=-st.x.numpy()[before], v=st.v.numpy()[before], ped_counts=ped_counts)
+            tracker.gap_block = (not served) and waiting
 
     def _advance_ped_wait(self, ped_wait, k, schedule, arrivals=None):
         """Each crossing's longest pedestrian wait at the end of an option (as _advance_prediction
@@ -204,6 +220,7 @@ class WorldModelPlanner:
         during the option join its count there (they walk on if phase k serves it), waiting half
         the option on average."""
         tr = copy.copy(tracker)
+        tr.gap_block = False                     # set from the predicted state (_set_gap_block)
         tr.begin_green(k, ped_counts)
         for p in range(len(schedule)):
             tr.advance(self.cfg.dt, p >= n_clear)
@@ -242,6 +259,7 @@ class WorldModelPlanner:
                 codes = self._codes(timeline, links)
                 ya, yx = self._yield(timeline, links, peds)
                 _, _, state = self.wm.rollout(state, codes, ya, yx, self._green_start(codes, state), use_glosa=False)
+                self._set_gap_block(tracker, state, links, peds)
                 k = self.upper.act(self._predicted_upper(state, tracker, peds, delays, lw, pw, links), tracker.mask(),
                                    deterministic=True)
             sched, n_clear = self.plan.option_schedule(prev, k, self.n_window)
@@ -329,12 +347,19 @@ class WorldModelPlanner:
                 veh = float((n[:J] * dl[:J]).sum()) * d
                 bike = float((n[J:] * dl[J:]).sum()) * d
                 ped = sum(peds[c] * delays[c] for c in peds) * d
-            a, b, g = self.weights
             switch = self.cfg.switch_cost * (n_clear > 0)
             # the starvation charge of the option, as r_upper charges it (README Departures 10)
             wait = self._predicted_wait_charge(getattr(self, "_lane_wait", None), sched)
+            prio = 0.0
+            if self.cfg.wait_priority > 0:     # README Departures 27: built-up delay, option start and end averaged
+                _, n0, d0, _ = self._row_stats(st)
+                _, n1, d1, _ = self._row_stats(end)
+                prio = 0.5 * (float((n0[:J] * d0[:J]).sum()) + float((n1[:J] * d1[:J]).sum())) / self.cfg.wait_priority * d
             ped_wait = self._predicted_ped_wait_charge(getattr(self, "_ped_wait", None), sched)   # Departures 17
-            r = -self.cfg.upper_reward_scale * (a * (veh + wait) + b * (ped + ped_wait) + g * bike + switch)
+            c_parts, r_fixed = upper_reward_parts(self.cfg, veh=veh, ped=ped, bike=bike, starv=wait, prio=prio,
+                                                  ped_wait=ped_wait, switch=switch, corr2=0.0)
+            r = upper_reward(self.cfg, self.weights, c_parts, r_fixed)
+            self._set_gap_block(tr, end, links, peds)
             score = r + self.cfg.gamma_up ** (d / self.cfg.window) * float(self.upper.value(s_next, tr.mask())[0])
             if score > best_score:
                 best, best_score = int(k), score

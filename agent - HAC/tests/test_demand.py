@@ -285,6 +285,33 @@ def test_skewed_mix():
         pass
 
 
+
+def test_train_focus_cells():
+    # train_focus_share of the training episodes (drawn per episode) is sampled demand from a train_focus_cells
+    # cell; the other episodes are exactly the usual ones (stratified cells and skewed-mix episodes); 0 = off;
+    # Stage 0 is never affected.
+    base = HACConfig()
+    cfg = HACConfig(train_focus_share=0.5, train_focus_cells="LLL,LLM,LLH")
+    eps = range(150)
+    info = lambda t: t[2].info if t[2] is not None else None        # noqa: E731
+    ref = [info(episode_traffic(base, "train", ep)) for ep in eps]
+    got = [info(episode_traffic(cfg, "train", ep)) for ep in eps]
+    changed = [ep for ep in eps if got[ep] != ref[ep]]
+    assert all(got[ep]["cell"] in ("LLL", "LLM", "LLH") for ep in changed)
+    assert 0.35 < len(changed) / len(eps) < 0.65
+    assert {got[ep]["cell"] for ep in changed} == {"LLL", "LLM", "LLH"}
+    assert [info(episode_traffic(cfg, "train", ep)) for ep in eps] == got                 # deterministic
+    assert [info(episode_traffic(HACConfig(train_focus_share=0.0, train_focus_cells="LLL"), "train", ep))
+            for ep in eps] == ref
+    assert [info(episode_traffic(cfg, "stage0", ep)) for ep in range(30)] == \
+        [info(episode_traffic(base, "stage0", ep)) for ep in range(30)]
+    try:
+        episode_traffic(HACConfig(train_focus_share=0.5, train_focus_cells="LLX"), "train", 0)
+        assert False, "bad cell accepted"
+    except ValueError:
+        pass
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
