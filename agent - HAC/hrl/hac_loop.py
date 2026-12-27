@@ -34,7 +34,8 @@ from .lower.reward import (goal_potential, lower_step_reward, packed_room, red_d
                            window_goal_reward)
 from .lower.reference import reference_accel
 from .lower.state import lower_obs
-from .safety.cbf import B_SPEED, BOUND_NAMES, CBFParams, can_stop, cbf_filter, h_green, red_activation
+from .safety.cbf import (B_SPEED, BOUND_NAMES, CBFParams, can_stop, cbf_filter, floor_stop_distance, h_green,
+                         h_stop, red_activation)
 from .upper.decision import UpperDecisionMixin
 from .upper.masking import PhaseTracker, gap_out_state
 from .upper.option import Option
@@ -58,6 +59,18 @@ CORR_MATERIAL = ((0.1, "cbf_interventions_gt01"), (0.5, "cbf_interventions_gt05"
 HARD_BRAKE = -3.0          # commanded a* at or below this [m/s^2] is a hard-braking CAV-step
 SATURATED = 0.99           # |tanh output| above this: the lower actor's action is at its range limit
 GOAL_TOL = 2.0             # a CAV within this of its window-end target [m] reached it
+
+# Checks of the safety proof's bounds (docs/safety_section_fixed.tex; README Departure 35), in the
+# episode stats only. eps = b_max dt^2 / 8.
+#   dilemma_commits_marginal     commits whose actuated stopping point was still before the line
+#   committed_red_crossings      committed CAVs crossing their stop line during red (red_light_violations
+#                                counts held / free CAVs only)
+#   h_stop_below_eps_*           observed h_stop < -eps, with the same leader as last step or a new one
+#   held_h0_below_bound          held CAVs observed with h0_red = d_stop - v^2/2b_max < d_s - eps (the bound
+#                                under commit_rule "h_red"; "stop_point" holds such CAVs on purpose)
+#   held_cannot_stop             held CAVs whose actuated stopping point is past the line (either rule)
+PROOF_COUNTS = ("dilemma_commits_marginal", "committed_red_crossings", "h_stop_below_eps_same_leader",
+                "h_stop_below_eps_new_leader", "held_h0_below_bound", "held_cannot_stop")
 
 # Episode statistics added for the training log, all summed over the episode (finish() divides).
 EXTRA_COUNTS = (
@@ -153,7 +166,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             "shaping_sum", "max_green_outs", "gap_outs", "upper_nonfinite_rows", "wm_nonfinite_targets",
             # longest current waiting time seen on a car lane before the line [s] (a maximum, not a sum)
             "veh_wait_max") + CBF_COUNTS
-            + EXTRA_COUNTS}
+            + EXTRA_COUNTS + PROOF_COUNTS}
         self.stats["min_gap"] = np.inf
         self._last_cost = (0.0, 0.0, 0.0)
         self._last_wait = 0.0
@@ -170,6 +183,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         self.violation_log = []
         self._prev_state_string = None
         self._prev_leader = {}
+        self._new_leader = {}
 
     def _red_credit(self, vid):
         """Window-end credit (lower/reward.py red_distance_credit) of vid in the current option,
@@ -304,6 +318,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             if has[n_] and gap[n_] < cfg.d_0 - 1e-6:
                 key = "gap_below_d0_new_leader" if self._prev_leader.get(vid) != leader_ids[vid] else "gap_below_d0_same_leader"
                 self.stats[key] += 1
+        self._new_leader = {vid: self._prev_leader.get(vid) != leader_ids[vid] for vid in zone_ids}
         self._prev_leader = leader_ids
 
         # (1) per-step reward of last step's transitions
@@ -343,6 +358,8 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                     self.stats["sumo_overrides_junction"] += 1      # yielding inside the junction / permitted turn
                 else:
                     self.stats["sumo_overrides_other"] += 1
+            if p["x"] < 0 <= x_next and p.get("red_committed") and vid not in env.teleported:
+                self.stats["committed_red_crossings"] += 1
             if p["x"] < 0 <= x_next and p["red"] and vid not in env.teleported:
                 self.stats["red_light_violations"] += 1
                 if len(self.violation_log) < 50:
@@ -478,7 +495,11 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
         committed_before = set(self.committed)
         committed, red_active = red_activation(zone_ids, crossed, code == GREEN, code == YELLOW, stoppable,
                                                self.committed, self.held)
-        self.stats["dilemma_commits"] += len(self.committed - committed_before)
+        new_commits = self.committed - committed_before
+        self.stats["dilemma_commits"] += len(new_commits)
+        if new_commits:
+            nc = np.array([vid in new_commits for vid in zone_ids], bool)
+            self.stats["dilemma_commits_marginal"] += int((d_stop[nc] - floor_stop_distance(v[nc], self.cbf) >= 0).sum())
         gated = crossed | (code == GREEN) | ((code == YELLOW) & committed)
         tau_win = (len(opt.schedule) - opt.ptr) * dt
         g_next = np.array([crossed[m] or self.plan.link_green_in_phase(opt.k, int(links[m])) for m in range(n)], float)
@@ -498,10 +519,19 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
             self.stats["lead_steps"] += int(hl.sum())
             self.stats["h_green_neg_steps"] += int((hg < -1e-6).sum())
             self.stats["h_green_neg_depth_sum"] += float(np.maximum(0.0, -hg).sum())
+        eps = self.cbf.b_max * dt ** 2 / 8
+        if hl.any():
+            low = h_stop(gp[hl], v[hl], vlp[hl], self.cbf) < -eps - 1e-6
+            newl = np.array([self._new_leader.get(vid, True) for vid, h in zip(zone_ids, hl) if h], bool)
+            self.stats["h_stop_below_eps_new_leader"] += int((low & newl).sum())
+            self.stats["h_stop_below_eps_same_leader"] += int((low & ~newl).sum())
         if red_active.any():
             ra = red_active
             self.stats["red_active_steps"] += int(ra.sum())
             self.stats["red_cannot_stop_steps"] += int((d_stop[ra] < v[ra] ** 2 / (2 * self.cbf.b_max)).sum())
+            h0 = d_stop[ra] - v[ra] ** 2 / (2 * self.cbf.b_max)
+            self.stats["held_h0_below_bound"] += int((h0 < self.cbf.d_s - eps - 1e-6).sum())
+            self.stats["held_cannot_stop"] += int((d_stop[ra] - floor_stop_distance(v[ra], self.cbf) < -1e-6).sum())
         # lower_action_range "residual" (README Departures 22): the reference driver's acceleration, the
         # base the policy's correction is added to and one more input of S_lower
         residual = self.lower.action_range == "residual"
@@ -582,6 +612,7 @@ class HACController(UpperDecisionMixin, WorldModelPlanner):
                                      "v": float(v[m]), "odo": float(obs["odo"][i]), "x": float(x[m]),
                                      "gated": bool(gated[m]), "is_ev": bool(is_ev[m]),
                                      "red": bool(code[m] == RED and not crossed[m] and not committed[m]),
+                                     "red_committed": bool(code[m] == RED and not crossed[m] and committed[m]),
                                      "phi": float(phi[m]), "link": int(links[m]), "red_active": bool(red_active[m]),
                                      "permitted": bool(links[m] >= 0 and state_now[int(links[m])] == "g"),
                                      "cbf_lowered": bool(info["intervened"][m]),

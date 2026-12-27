@@ -1256,6 +1256,31 @@ These are implementation choices; each is a config flag or a single place in the
     - **Runs:** 300 episodes from phase11wr ep_0699, with the usual mix as the control (`ft_ctrl`,
       share 0) against `ft_light`. Both are then judged on the 54 validation traffics
       (`runs/_analysis/ft_run.sh`).
+35. **Safety-proof variants of the CBF: `stop_lead_worst_case`, `commit_rule`** (26 Dec 2026, user;
+    default off = the behaviour of every trained model). A review of the draft safety proof
+    (`docs/safety_section_fixed.tex`) found two places where the code is not covered by it.
+    - **`stop_lead_worst_case = True`**: `a_stop` assumes the leader brakes at `b_max` during the
+      step. Its stopping point then stays put, and the condition is `T(v, a) <= gamma_c h_stop`
+      (proof Def. 3). Off, `a_stop` uses the leader's last measured acceleration. A leader that brakes
+      hard right after accelerating can then push `h_stop` below 0: 0.16% of random safe states, by up
+      to 0.87 m. `a_green` keeps the measured acceleration either way. The older `a_lead_conservative`
+      switch is different: it also changes `a_green`, and a stopped leader is predicted to roll
+      back 0.6 m.
+    - **`commit_rule = "stop_point"`**: at yellow a CAV is committed only if it cannot stop before the
+      line at all. That is decided by its actuated stopping point: braking at `max(-b_max, -v/dt)`,
+      because CAVs are commanded by speed (`floor_stop_distance`). The default `"h_red"` commits a CAV
+      that cannot stop `d_s` before the line. Such a CAV is not guaranteed to cross before red (proof
+      Remark 5). A 0 m margin would not do either: a held CAV could still roll up to 0.156 m past
+      the line.
+    - **New episode stats** (`PROOF_COUNTS`, stats only):
+      - `dilemma_commits_marginal`: commits whose actuated stopping point was before the line.
+      - `committed_red_crossings`: committed CAVs crossing during red. `red_light_violations` does not
+        count committed CAVs.
+      - `h_stop_below_eps_same_leader` / `_new_leader`: observed `h_stop < -b_max dt^2/8`.
+      - `held_h0_below_bound`: held CAVs with `d_stop - v^2/2b_max < d_s - b_max dt^2/8` (the bound under
+        `"h_red"`; `"stop_point"` holds such CAVs on purpose).
+      - `held_cannot_stop`: held CAVs whose actuated stopping point is past the line (either rule).
+    - **Tests:** `tests/test_cbf.py` (floor stopping distance, commit rule, worst-case leader).
 
 Episodes log the phase prediction's accuracy (`phase_pred2_acc`, `phase_pred3_acc`: the phase
 predicted for the next window and the one after it, against the phase then chosen, with

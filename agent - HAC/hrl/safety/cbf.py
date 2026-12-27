@@ -25,13 +25,20 @@ class CBFParams:
     red_linear_approx: bool = False
     use_stop_backstop: bool = True
     a_lead_conservative: bool = False
+    # Safety-proof variants (docs/safety_section_fixed.tex, README Departure 35); off = as trained.
+    stop_lead_worst_case: bool = False
+    commit_rule: str = "h_red"
 
     @classmethod
     def from_config(cls, cfg):
+        rule = getattr(cfg, "commit_rule", "h_red")
+        if rule not in ("h_red", "stop_point"):
+            raise ValueError(f"commit_rule must be 'h_red' or 'stop_point', not {rule!r}")
         return cls(dt=cfg.dt, gamma_c=cfg.gamma_c, b_max=cfg.b_max, d_s=cfg.d_s, tau_h=cfg.tau_h,
                    d_0=cfg.d_0, a_max=cfg.a_max, a_min=cfg.a_min, v_max=cfg.v_max,
                    red_linear_approx=cfg.red_linear_approx, use_stop_backstop=cfg.use_stop_backstop,
-                   a_lead_conservative=cfg.a_lead_conservative)
+                   a_lead_conservative=cfg.a_lead_conservative,
+                   stop_lead_worst_case=getattr(cfg, "stop_lead_worst_case", False), commit_rule=rule)
 
 
 def h_red(d_stop, v, p):
@@ -42,8 +49,38 @@ def h_green(gap, v, p):
     return gap - p.tau_h * v - p.d_0
 
 
+def h_stop(gap, v, v_lead, p):
+    return gap + (v_lead ** 2 - v ** 2) / (2 * p.b_max) - p.d_0
+
+
+def t_min(v, p):
+    """Smallest one-step advance of the stopping point p + v^2/2b_max (proof Lemma 1). The CAVs are
+    commanded by speed (setSpeed(v + a dt), ballistic), so the hardest braking is
+    max(-b_max, -v/dt): a CAV slower than b_max dt that must stop rolls v dt/2, more than v^2/2b_max.
+    0 <= t_min <= eps = b_max dt^2 / 8."""
+    v = np.asarray(v, dtype=float)
+    bdt = p.b_max * p.dt
+    return np.where(v < bdt, 0.5 * v * p.dt * (1.0 - v / bdt), 0.0)
+
+
+def floor_stop_distance(v, p):
+    """Distance a speed-commanded CAV needs to come to rest braking as hard as it can: whole steps at
+    b_max, then one step from the speed r left to zero (proof Def. 1, the actuated stopping point)."""
+    v = np.asarray(v, dtype=float)
+    bdt = p.b_max * p.dt
+    r = v - np.floor(v / bdt) * bdt
+    return v ** 2 / (2 * p.b_max) + t_min(r, p)
+
+
 def can_stop(d_stop, v, p):
-    """Activation test of Sec. 5.2: the vehicle can still stop before the line."""
+    """Commit test at yellow (Sec. 5.2): True = the CAV is held, False = committed.
+
+    commit_rule "h_red" (every trained model): it can stop at least d_s before the line.
+    "stop_point": it can stop before the line at all, given the speed actuation, so only CAVs whose
+    actuated stopping point is past the line are committed (proof Remark 5).
+    """
+    if getattr(p, "commit_rule", "h_red") == "stop_point":
+        return np.asarray(d_stop, dtype=float) - floor_stop_distance(v, p) >= 0
     return h_red(d_stop, v, p) >= 0
 
 
@@ -106,9 +143,14 @@ def a_stop_bound(gap, v, v_lead, a_lead, p):
     """
     dt, b = p.dt, p.b_max
     h = gap + v_lead ** 2 / (2 * b) - v ** 2 / (2 * b) - p.d_0
-    v_lead_next = np.maximum(v_lead + a_lead * dt, 0.0)
-    const = (gap + (v_lead - v) * dt + 0.5 * a_lead * dt ** 2 + v_lead_next ** 2 / (2 * b)
-             - v ** 2 / (2 * b) - p.d_0 - (1 - p.gamma_c) * h)
+    if getattr(p, "stop_lead_worst_case", False):
+        # The leader brakes at b_max this step (proof Def. 3): its stopping point does not move, so
+        # h_stop(k+1) = h - T(v, a) and the condition is T(v, a) <= gamma_c h. a_lead is not used.
+        const = p.gamma_c * h - v * dt
+    else:
+        v_lead_next = np.maximum(v_lead + a_lead * dt, 0.0)
+        const = (gap + (v_lead - v) * dt + 0.5 * a_lead * dt ** 2 + v_lead_next ** 2 / (2 * b)
+                 - v ** 2 / (2 * b) - p.d_0 - (1 - p.gamma_c) * h)
     c2 = dt ** 2 / (2 * b)
     c1 = dt ** 2 / 2 + v * dt / b
     return _quadratic_upper_root(c2, c1, const)

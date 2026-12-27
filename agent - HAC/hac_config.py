@@ -259,6 +259,11 @@ class HACConfig:
     red_linear_approx: bool = False          # use a_red ≈ c0/c1 instead of the exact root
     use_stop_backstop: bool = True           # add h_stop (Sec. 5.2); it covers the leader's one-step lag
     a_lead_conservative: bool = False        # use a_lead = -b_max instead of a_lead_prev
+    # Safety-proof variants (docs/safety_section_fixed.tex, README Departure 35); off = as trained.
+    stop_lead_worst_case: bool = False       # h_stop assumes the leader brakes at b_max this step (a_green
+                                             # keeps the measured acceleration)
+    commit_rule: str = "h_red"               # yellow commit: "h_red" (can't stop d_s before the line) or
+                                             # "stop_point" (actuated stopping point past the line)
 
     # ---------------------------------------------------- world model (Sec. 4)
     H_w: int = 3                             # windows rolled out
