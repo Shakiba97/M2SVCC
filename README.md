@@ -1,62 +1,130 @@
-# M2SVCC (Multimodal Multiscale Signal-Vehicle Coupled Control)
+<h1 align="center">M²SVCC</h1>
 
-## About
-This project implements a Model Predictive Control (MPC)–based Mixed-Integer Nonlinear Programming (MINLP) **optimization framework** for multimodal signal–vehicle coupled control with Connected and Automated Vehicles (CAVs). The framework jointly optimizes traffic signal timing and CAV trajectories to maximize throughput, minimize user delays, and reduce fuel and energy consumption at signalized intersections, and has been successfully **deployed and validated in the real-world** Mcity Test Facility.
+<p align="center">
+  <b>Multimodal Multiscale Signal–Vehicle Coupled Control</b><br>
+  Joint control of traffic signals and connected and automated vehicles (CAVs) at an intersection shared by
+  cars, pedestrians and cyclists. The problem is solved two ways: a model-predictive optimization that has been
+  <b>field-tested at Mcity</b>, and a <b>hierarchical reinforcement-learning</b> agent with <b>provably safe</b> CAV control.
+</p>
 
-The whole process is summarized in the diagram below:  
+<p align="center">
+  <img src="https://img.shields.io/badge/Python-3.12%2B-3776AB?logo=python&logoColor=white" alt="Python">
+  <img src="https://img.shields.io/badge/PyTorch-2.9-EE4C2C?logo=pytorch&logoColor=white" alt="PyTorch">
+  <img src="https://img.shields.io/badge/SUMO-traffic%20simulation-2E8B57" alt="SUMO">
+  <img src="https://img.shields.io/badge/GAMS-MINLP-1F4E79" alt="GAMS">
+  <a href="https://www.sciencedirect.com/science/article/pii/S0968090X26004183"><img src="https://img.shields.io/badge/Paper-Transportation%20Research%20Part%20C%202026-B31B1B" alt="Paper"></a>
+</p>
 
-![MPC Agent Diagram](Slides/Diagram2.png)
-Within a Python-based environment, the system operates in a closed loop where traffic states are continuously updated through SUMO, optimized control actions are generated using GAMS, and the resulting signal timings and vehicle trajectories are fed back into the simulation for real-time control
+## Two controllers, one intersection
 
+<table>
+<tr>
+<th width="50%">Optimization: MPC-MINLP</th>
+<th width="50%">Learning: Hierarchical RL</th>
+</tr>
+<tr>
+<td valign="top">
 
-## Requirements
-| Dependency | Version | Notes |
-|------------|---------|-------|
-| Python | 3.12 | |
-| [GAMS](https://www.gams.com/download/) | 46.5 | Requires valid license; see [Python API setup](https://www.gams.com/latest/docs/API_PY_GETTING_STARTED.html). `agent/mpc_agent.py` expects it in `/opt/gams` (`gams_dir`) |
-| [SUMO](https://eclipse.dev/sumo/) | 1.20.0 | Must be on `PATH`; set `SUMO_HOME` env variable |
-| numpy | latest | |
-| matplotlib | latest | |
-| gamsapi | matched to GAMS 46.5 | Installed via GAMS installer, not pip |
-| traci | latest | Bundled with SUMO |
-| sumolib | latest | Bundled with SUMO |
+<img src="Slides/Diagram2.png" width="100%">
 
-## Structure
-```
-M2SVCC/
-├── main.py                      # Entry point — configure and run a scenario here
-├── setup.py                     # Package setup
-├── Requirements.txt             # Python dependencies
-│
-├── agent/
-│   ├── mpc_agent.py             # MPC agent: orchestrates A1/A2/A3 control loop
-│   └── gams_models/             # GAMS files for A2 (signal) and A3 (trajectory) optimization
-│
-├── agent - HAC/                 # Hierarchical RL agent (HAC) on the same environment; see its README
-│
-├── environment/
-│   ├── single_intersection.py   # SUMO interface: TraCI I/O, state estimation, signal commands, metrics
-│   ├── sumo_network_reader.py   # Reads lanes, crossings and phases from the .net.xml
-│   ├── sumo_routes_generator.py # Writes the vehicle, cyclist and pedestrian routes
-│   └── network_model/           # SUMO networks, signal programs (.add.xml) and .sumocfg files
-│
-├── configs/
-│   └── set_parameters.py        # All model parameters: phasing, turning treatments, demand
-│
-├── Results/                     # Simulation output (generated at runtime)
-└── Slides/
-    ├── Diagram2.png             # Architecture diagram
-    └── documentation.docx       # Detailed algorithm documentation
-```
+- **Two time scales.** Every 5 s, a MILP plans the signal phases and vehicle sequences; every 0.5 s, an NLP refines each CAV's trajectory.
+- **Closed loop.** Solved in GAMS against the live SUMO state, then applied through TraCI.
+- **Pedestrian-aware phasing.** Concurrent or exclusive pedestrian phases; permitted, protected, leading-interval or delayed right turns.
+- **Field-tested.** The base SVCC model ran on the Mcity CAV testbed (University of Michigan).
 
+</td>
+<td valign="top">
 
-## Running the Model
+<img src="Slides/HRL_diagram.png" width="100%">
+
+- **Signal agent.** A masked discrete SAC picks the next phase every 5 s.
+- **CAV agent.** One SAC policy, shared by all CAVs, adds a learned correction to an IDM + GLOSA reference every 0.5 s.
+- **World model.** Predicts the next three signal windows and gives every CAV a target position.
+- **Safety.** A control-barrier-function (CBF) filter; red-light and stopping-distance safety are formally proven ([proof](agent%20-%20HAC/docs/provable_safety.pdf)).
+- **Real time.** About 40 ms per signal decision and under 1 ms for all CAVs, with no solver at run time.
+
+</td>
+</tr>
+</table>
+
+## Results
+
+<p align="center"><img src="Slides/Picture11.png" width="80%"></p>
+<p align="center"><sub>Case study for both controllers: Denny Way and Fairview Avenue, downtown Seattle, modelled in SUMO.</sub></p>
+
+| Change vs an actuated signal | MPC-MINLP ¹ | Hierarchical RL ² |
+|---|:---:|:---:|
+| Fuel (petrol cars) | **−34%** | **−38%** |
+| Energy (electric cars) | – | **−22%** |
+| Car time loss | **−16%** | **−8%** |
+| Pedestrian time loss | **−24%** | **−27%** |
+| Cyclist time loss | **−29%** | **−20%** |
+
+<sub>¹ Medium pedestrian and cyclist demand, concurrent phasing with permitted right turns.
+² Mean over 262 unseen test demands, from light to heavy for cars, pedestrians and cyclists. All differences are
+significant (p &lt; 0.01). The agent also beats max-pressure control on all five measures (−40%, −21%, −15%, −8%, −5%),
+with 0 collisions and 0 red-light violations in all test runs.</sub>
+
+### MPC-MINLP: trade-offs across signal settings
+
+<p align="center"><img src="Slides/Picture22.png" width="100%"></p>
+
+Fuel and energy savings hold in every signal setting. The settings trade off differently:
+- **Concurrent-permitted right**: best overall mobility for all modes
+- **Concurrent-protected right**: best safety for active users under high demand
+- **Exclusive phase**: eliminates vehicle–pedestrian conflicts entirely under high demand (conflicts → 0)
+- **Concurrent-delayed turn**: most balanced across all three dimensions
+
+### Hierarchical RL vs actuated and max-pressure control
+
+<table>
+<tr>
+<td width="50%" valign="top"><img src="Slides/HRL_results_vs_baselines.png" width="100%"><br>
+<sub><b>Change vs each baseline</b>, per measure and demand level (blue = better).</sub></td>
+<td width="50%" valign="top"><img src="Slides/HRL_cav_driving.png" width="100%"><br>
+<sub><b>How the CAV agent drives.</b> It slows early and reaches the line at speed just as the light turns green, where SUMO's driver stops.</sub></td>
+</tr>
+</table>
+
+### Field test at Mcity
+
+<p align="center">
+  <img src="Slides/Screencast-from-2024-07-09-12-28-35.gif" width="80%" alt="Deployment at the Mcity CAV testbed, University of Michigan">
+</p>
+
+The base SVCC version of the MPC controller ran on the Mcity physical CAV testbed (University of Michigan), improving
+system efficiency by more than 25% in simulation and in the field.
+
+<table>
+  <tr>
+    <td align="center"><img src="Slides/Picture1.png" width="400"></td>
+    <td align="center"><img src="Slides/Picture2.png" width="400"></td>
+  </tr>
+</table>
+
+## Quick start
+
+**MPC-MINLP** needs [GAMS](https://www.gams.com/download/) 46.5 (licensed, in `/opt/gams`) and [SUMO](https://eclipse.dev/sumo/) 1.20:
 
 ```bash
-python main.py                                   # multi_scale (M2SVCC), asymmetric volumes
-python main.py --seed 30000                      # sets both random_seed (arrivals) and the SUMO seed
-python main.py --control actuated --volume symmetric
+python main.py                      # M2SVCC
+python main.py --seed 30000         # another demand seed
+python main.py --control actuated   # actuated baseline
 ```
+
+**Hierarchical RL** needs PyTorch and SUMO 1.26 (libsumo); no GAMS. Details in the [HRL README](agent%20-%20HAC/README.md):
+
+```bash
+cd "agent - HAC"
+python stage0_world_model.py --run-name demo --episodes 6   # pre-train the world model
+python train.py --run-name demo --set episodes=1500          # train both agents
+python evaluate.py --run-name demo                           # evaluate on unseen demand seeds
+```
+
+<details>
+<summary><b>MPC-MINLP: options, parameters, outputs and known limitations</b></summary>
+
+<br>
 
 | Option | Values | Default |
 |---|---|---|
@@ -73,10 +141,14 @@ The script will:
 3. Feed the optimized control actions back to SUMO via TraCI
 4. Log mobility, safety, and sustainability metrics to `Results/`
 
-Ensure GAMS and SUMO are installed and accessible on your `PATH` before running.
-
-  
-> **Signal phasing** (concurrent vs exclusive) and **turning treatment** (permitted, protected, LPI, delayed right turn) are configured in `configs/set_parameters.py`.
+| Dependency | Version | Notes |
+|------------|---------|-------|
+| Python | 3.12 | |
+| [GAMS](https://www.gams.com/download/) | 46.5 | Requires valid license; see [Python API setup](https://www.gams.com/latest/docs/API_PY_GETTING_STARTED.html). `agent/mpc_agent.py` expects it in `/opt/gams` (`gams_dir`) |
+| [SUMO](https://eclipse.dev/sumo/) | 1.20.0 | Must be on `PATH`; set `SUMO_HOME` env variable |
+| numpy, matplotlib | latest | |
+| gamsapi | matched to GAMS 46.5 | Installed via GAMS installer, not pip |
+| traci, sumolib | latest | Bundled with SUMO |
 
 #### Key parameters (`configs/set_parameters.py`)
 
@@ -128,20 +200,16 @@ Yellow, all-red, flashing don't-walk and LPI times follow from `ped_phasing` and
 - "number of times each phase happened" in the results is the phase's total seconds divided
   by 5 (seconds in 5 s steps), not a count of how often the phase started.
 
-## Key Results
+</details>
 
-### Single intersection (SUMO simulation)
-The intersection on Denny Way and Faireview, Downtown Seattle, Washington:
-<p align="center">
-  <img src="Slides/Picture11.png" width="60%"/>
-</p>
+<details>
+<summary><b>MPC-MINLP: detailed results table</b></summary>
 
-#### Performance Metrics:  
-- Total and per-mode loss time, waiting time, and queue length (vehicles, pedestrians, cyclists)
-- Fuel and energy consumption by vehicle type (ICE, EV)
-- Traffic conflict counts (safety metric)
+<br>
 
-Compared to an actuated signal baseline (permitted right), M²SVCC achieves the following under medium active user demand in the concurrent-permitted setting:  
+Compared with an actuated signal (permitted right turns), under medium pedestrian and cyclist demand in the
+concurrent-permitted setting:
+
 | Metric | Actuated | M²SVCC | Improvement |
 |---|---|---|---|
 | Fuel consumption (mg/veh) | ~103 | ~68 | **~34%** |
@@ -152,33 +220,20 @@ Compared to an actuated signal baseline (permitted right), M²SVCC achieves the 
 | Pedestrian time loss (s/ped) | ~48 | ~37 | **~24%** |
 | Veh–pedestrian conflicts | 261 | 231 | **~11%** |
 
-Sustainability improvements (fuel and energy reduction) are consistent across all signal settings.
-The framework also exposes clear policy trade-offs:
-- **Concurrent-permitted right**: best overall mobility for all modes
-- **Concurrent-protected right**: best safety for active users under high demand
-- **Exclusive phase**: eliminates vehicle–pedestrian conflicts entirely under high demand (conflicts → 0)
-- **Concurrent-delayed turn**: most balanced across all three dimensions
+</details>
 
-<p align="center">
-  <img src="Slides/Picture22.png" width="90%"/>
-</p>
+## Repository structure
 
-### Mcity network real-world testing, University of Michigan, Michigan
-Deployment at Mcity physical automated vehicle testbed, University of Michigan:  
-![Deployment at Mcity physical automated vehicle testbed, University of Michigan](Slides/Screencast-from-2024-07-09-12-28-35.gif)
-
-evaluated performance in simulation and real-world deployment (Mcity testbed), achieving >25% improvement in system efficiency:
-<table>
-  <tr>
-    <td align="center">
-      <img src="Slides/Picture1.png" width="400">
-    </td>
-    <td align="center">
-      <img src="Slides/Picture2.png" width="400">
-    </td>
-  </tr>
-</table>
-
+```
+M2SVCC/
+├── main.py            # run the MPC-MINLP controller
+├── agent/             # MPC agent and GAMS models (MILP signals, NLP trajectories)
+├── agent - HAC/       # hierarchical RL agent, tests and safety proof (docs/)
+├── environment/       # SUMO interface, networks and route generator
+├── configs/           # scenario parameters: phasing, turning treatment, demand
+├── Results/           # simulation outputs
+└── Slides/            # figures and documentation
+```
 
 ## Contributors
 
@@ -189,10 +244,9 @@ evaluated performance in simulation and real-world deployment (Mcity testbed), a
 ## Related work
 
 > Naderian, S., et al. (2026). *Multimodal MultiScale Signal-Vehicle Coupled Control*, Transportation Research Part C: Emerging Technologies. [(link)](https://www.sciencedirect.com/science/article/pii/S0968090X26004183)
-  
+
 > Guo, Q., & Ban, X. (2023). *A multi-scale control framework for urban traffic control with connected and automated vehicles* Transportation Research Part B. [(link)](https://www.sciencedirect.com/science/article/abs/pii/S0191261523001121)
 
 Real-world validation of the base SVCC model was conducted at the Mcity connected and automated testbed:
 
 > Naderian, S., et al. (2025). *Testing Multiscale Signal-Vehicle Coupled Control with Connected and Automated Vehicles through remote access of Mcity 2.0* [(link)](https://papers.ssrn.com/sol3/papers.cfm?abstract_id=5202811)
-
