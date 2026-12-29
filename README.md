@@ -15,7 +15,7 @@
   <a href="https://www.sciencedirect.com/science/article/pii/S0968090X26004183"><img src="https://img.shields.io/badge/Paper-Transportation%20Research%20Part%20C%202026-B31B1B" alt="Paper"></a>
 </p>
 
-## Two controllers, one intersection
+## Two controllers
 
 <table>
 <tr>
