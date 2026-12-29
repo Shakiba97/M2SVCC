@@ -40,7 +40,7 @@
 - **Signal agent.** A masked discrete SAC picks the next phase every 5 s.
 - **CAV agent.** One SAC policy, shared by all CAVs, adds a learned correction to an IDM + GLOSA reference every 0.5 s.
 - **World model.** Predicts the next three signal windows and gives every CAV a target position.
-- **Safety.** A control-barrier-function (CBF) filter; red-light and stopping-distance safety are formally proven ([proof](agent%20-%20HAC/docs/provable_safety.pdf)).
+- **Safety.** A control-barrier-function (CBF) filter; red-light and stopping-distance safety are formally proven.
 - **Real time.** About 40 ms per signal decision and under 1 ms for all CAVs, with no solver at run time.
 
 </td>
