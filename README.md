@@ -3,7 +3,7 @@
 <p align="center">
   <b>Multimodal Multiscale Signal–Vehicle Coupled Control</b><br>
   Joint control of traffic signals and connected and automated vehicles (CAVs) at an intersection shared by
-  cars, pedestrians and cyclists. The problem is solved two ways: a model-predictive optimization that has been
+  cars, pedestrians and cyclists. The problem is solved two ways: a <b>model-predictive control</b> optimization that has been
   <b>field-tested at Mcity</b>, and a <b>hierarchical reinforcement-learning</b> agent with <b>provably safe</b> CAV control.
 </p>
 
